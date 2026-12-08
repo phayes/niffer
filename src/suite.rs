@@ -1,8 +1,8 @@
 use crate::{
-    CompileError, CompileOptions, Configuration, Filter, OverrideRef, Runner, TestInput, TestPlan,
-    TestReport, UnresolvedOverride, UnresolvedReason, compile,
+    CompileError, CompileOptions, Configuration, Filter, Mode, OverrideRef, Runner, TestInput,
+    TestPlan, TestReport, compile,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Required lane counts used by the default suite.
 const DEFAULT_SIZES: &[u32] = &[1, 2, 3, 7, 8, 31, 32, 64, 127, 128, 255, 256];
@@ -10,39 +10,6 @@ const DEFAULT_SIZES: &[u32] = &[1, 2, 3, 7, 8, 31, 32, 64, 127, 128, 255, 256];
 const DEFAULT_OPTIONAL_SIZES: &[u32] = &[257, 511, 512, 1023, 1024];
 /// Report label for tests with no arguments.
 const INVOCATION: &str = "invocation";
-
-/// A named set of WESL feature flags, used to test one version of the shader.
-/// For example, separate modes can test code with and without subgroup operations.
-///
-/// ```
-/// use niffer::Mode;
-///
-/// let mut subgroups = Mode::new("subgroups");
-/// subgroups.features.insert("subgroups".into(), true);
-/// subgroups.enable_subgroups = true;
-/// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Mode {
-    /// Label shown in reports. Must be nonempty and unique within the [`Suite`].
-    pub name: String,
-    /// Values for WESL `@if` flags; see [`CompileOptions::features`].
-    pub features: BTreeMap<String, bool>,
-    /// Enables subgroup operations in the shader. [`CompiledSuite::run`] skips
-    /// this mode's tests if `SUBGROUP` is not enabled on the device. Set WESL
-    /// flags separately.
-    pub enable_subgroups: bool,
-}
-
-impl Mode {
-    /// Creates a named mode with no feature flags set and subgroup support disabled.
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            features: BTreeMap::new(),
-            enable_subgroups: false,
-        }
-    }
-}
 
 /// Settings for testing shaders with several combinations of feature flags
 /// (modes) and workgroup sizes.
@@ -108,12 +75,16 @@ impl Default for Suite {
     }
 }
 
-/// Tests prepared by [`Suite::compile`] for every mode and configured size.
-/// Compilation needs no GPU and does not execute tests. Call [`Self::run`]
-/// with a [`Runner`] to execute them and collect their results.
+/// A collection of test plans returned by [`compile()`] or [`Suite::compile`],
+/// one for each requested shader mode.
+///
+/// The tests have been compiled but have not run. Inspect the plans without a
+/// GPU, or pass a [`Runner`] and a [`Filter`] to [`Self::run`] to execute them
+/// and collect results across all modes.
 #[derive(Clone, Debug)]
 pub struct CompiledSuite {
-    /// Compiled plan for each mode, in the order configured in the suite.
+    /// Each mode paired with its compiled tests, in the order supplied for
+    /// compilation. A mode's plan may be empty if its flags exclude all tests.
     pub plans: Vec<(Mode, TestPlan)>,
 }
 
@@ -213,106 +184,25 @@ impl SuiteReport {
     }
 }
 
-/// An error that prevented [`Suite::compile`] from preparing the tests.
-#[derive(Debug, thiserror::Error)]
-pub enum SuiteError {
-    /// Suite settings failed validation before compilation began. The message
-    /// identifies the problem, such as duplicate mode names or a zero lane count.
-    #[error("{0}")]
-    Invalid(String),
-    /// Compilation errors paired with their mode names, in suite order.
-    /// All modes are attempted; only failed modes appear here. Displaying
-    /// the error combines matching diagnostics and names the affected modes
-    /// and test modules.
-    ///
-    /// When override references could be checked in every mode, each
-    /// [`CompileError::Modules`] also lists size override references that
-    /// matched no declaration in any mode. A typo in one of these references
-    /// can leave a shader constant without a value and cause compilation to fail.
-    #[error("{}", compile_messages(.0))]
-    Compile(Vec<(String, CompileError)>),
-    /// Names of modules with no active `test_` functions in any mode.
-    /// Add tests or enable the WESL `@if` flags needed to include existing tests.
-    #[error("test module(s) {0:?} have no test_ functions under any mode")]
-    Untested(Vec<String>),
-    /// References in [`Suite::size_overrides`] with no matching declaration
-    /// in any test module or its imports under any mode. Check each reference's
-    /// module path, override name, and any `@if` conditions on the declaration.
-    #[error("{}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))]
-    UnresolvedOverrides(Vec<UnresolvedOverride>),
-}
-
-// Combine identical diagnostics across modes and list the affected mode
-// names. Each diagnostic already includes its test module names, so
-// errors from different modules remain separate.
-fn compile_messages(failures: &[(String, CompileError)]) -> String {
-    let messages = failures.iter().flat_map(|(mode, error)| {
-        error
-            .messages()
-            .into_iter()
-            .map(move |message| (mode.as_str(), message))
-    });
-    crate::compile::grouped_messages(messages, "mode", "modes").join("\n")
-}
-
 impl Suite {
-    /// Compiles all modes at every size in [`Self::sizes`] and
-    /// [`Self::optional_sizes`], without a GPU. Each input module must
-    /// contain tests in at least one mode. Optional sizes must compile too;
-    /// GPU resource limits are checked when [`CompiledSuite::run`] executes
-    /// the tests. No tests run during compilation.
+    /// Prepares the supplied test modules for all of this suite's modes,
+    /// without using a GPU or running tests.
+    ///
+    /// Workgroup tests compile at every required and optional size; tests with
+    /// no arguments use one lane. Each input module must declare a test enabled
+    /// in at least one mode. Supply source text and imports through `input`'s
+    /// resolver, then call [`CompiledSuite::run`] on the result to execute tests.
+    ///
+    /// Optional sizes must compile successfully too. They allow tests to be
+    /// skipped for device limits at execution time, not for compilation errors.
     ///
     /// # Errors
     ///
-    /// - [`SuiteError::Invalid`]: suite settings are invalid.
-    /// - [`SuiteError::Compile`]: compilation failed in one or more modes.
-    ///   All modes are attempted; the error lists only those that failed. Each
-    ///   mode reports invalid inputs or settings, or the first problem found
-    ///   in each failing module.
-    /// - [`SuiteError::Untested`]: compilation succeeded, but one or more
-    ///   modules have no active tests in any mode.
-    /// - [`SuiteError::UnresolvedOverrides`]: a size override has no matching
-    ///   declaration in the test modules or their imports under any mode.
-    pub fn compile(&self, input: &TestInput<'_>) -> Result<CompiledSuite, SuiteError> {
+    /// Returns [`CompileError::Invalid`] for invalid settings, including zero
+    /// or repeated sizes and empty or duplicate mode names. Other input
+    /// requirements and errors are the same as for [`compile()`].
+    pub fn compile(&self, input: &TestInput<'_>) -> Result<CompiledSuite, CompileError> {
         self.validate()?;
-
-        // Keep compiling after a failure to report errors from every mode.
-        let mut plans = Vec::new();
-        let mut failures = Vec::new();
-        for mode in &self.modes {
-            match self.compile_mode(input, mode) {
-                Ok(plan) => plans.push((mode.clone(), plan)),
-                Err(error) => failures.push((mode.name.clone(), error)),
-            }
-        }
-        if !failures.is_empty() {
-            // Feature flags can hide an override in one mode but include it
-            // in another. Only report a reference as unmatched if every mode
-            // confirmed that it has no match.
-            let unmatched: Vec<&[UnresolvedOverride]> = plans
-                .iter()
-                .map(|(_, plan)| plan.unresolved_overrides())
-                .chain(failures.iter().map(|(_, error)| match error {
-                    CompileError::Modules { unresolved, .. } => unresolved.as_slice(),
-                    _ => &[],
-                }))
-                .collect();
-            let everywhere = unresolved_in_every_mode(&unmatched);
-            for (_, error) in &mut failures {
-                if let CompileError::Modules { unresolved, .. } = error {
-                    *unresolved = everywhere.clone();
-                }
-            }
-            return Err(SuiteError::Compile(failures));
-        }
-        ensure_every_module_tested(&plans)?;
-        ensure_every_override_resolved(&plans)?;
-        Ok(CompiledSuite { plans })
-    }
-
-    // Compile one mode at every required and optional size. Modules with no
-    // active tests in this mode are recorded in the plan, not rejected.
-    fn compile_mode(&self, input: &TestInput<'_>, mode: &Mode) -> Result<TestPlan, CompileError> {
         let sized = |sizes: &[u32], required| {
             sizes
                 .iter()
@@ -323,41 +213,22 @@ impl Suite {
                 .collect::<Vec<_>>()
         };
         let options = CompileOptions {
+            modes: self.modes.clone(),
             invocation: self.configuration(INVOCATION.into(), 1),
             workgroups: [sized(&self.sizes, true), sized(&self.optional_sizes, false)].concat(),
-            features: mode.features.clone(),
-            enable_subgroups: mode.enable_subgroups,
-            // Feature flags may disable all tests in this mode. Suite::compile
-            // later requires each module to have tests in at least one mode.
-            allow_modules_without_tests: true,
-            // An @if condition may disable an override in this mode. Record
-            // unmatched references now and check for a match across all modes later.
-            allow_unresolved_overrides: true,
         };
         compile(input, &options)
     }
 
-    // Require distinct mode labels and positive, nonoverlapping size lists.
-    fn validate(&self) -> Result<(), SuiteError> {
-        let invalid = |message: String| Err(SuiteError::Invalid(message));
-        if self.modes.is_empty() {
-            return invalid("a suite needs at least one mode".into());
-        }
-        let mut names = BTreeSet::new();
-        for mode in &self.modes {
-            if mode.name.is_empty() || !names.insert(&mode.name) {
-                return invalid(format!(
-                    "mode names must be nonempty and unique: {:?}",
-                    mode.name
-                ));
-            }
-        }
+    // Reject zero sizes and duplicates within or across the two size lists.
+    // The shared compile function validates modes and configurations.
+    fn validate(&self) -> Result<(), CompileError> {
         let mut sizes = BTreeSet::new();
         for &size in self.sizes.iter().chain(&self.optional_sizes) {
             if size == 0 || !sizes.insert(size) {
-                return invalid(format!(
+                return Err(CompileError::Invalid(format!(
                     "workgroup sizes must be positive and appear once across sizes and optional sizes: {size}"
-                ));
+                )));
             }
         }
         Ok(())
@@ -372,78 +243,10 @@ impl Suite {
     }
 }
 
-// Rejects size override references with no matching declaration in any mode.
-// The plans must all use the same configured references.
-fn ensure_every_override_resolved(plans: &[(Mode, TestPlan)]) -> Result<(), SuiteError> {
-    let unmatched: Vec<_> = plans
-        .iter()
-        .map(|(_, plan)| plan.unresolved_overrides())
-        .collect();
-    let unresolved = unresolved_in_every_mode(&unmatched);
-    if unresolved.is_empty() {
-        Ok(())
-    } else {
-        Err(SuiteError::UnresolvedOverrides(unresolved))
-    }
-}
-
-// Keeps only references reported as unmatched in every mode. Each input list
-// contains one mode's unmatched references. If the declaring module was found
-// in any mode, report the missing override name rather than a missing module.
-fn unresolved_in_every_mode(modes: &[&[UnresolvedOverride]]) -> Vec<UnresolvedOverride> {
-    modes
-        .first()
-        .copied()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|candidate| {
-            let reasons = modes
-                .iter()
-                .map(|unmatched| {
-                    unmatched
-                        .iter()
-                        .find(|other| other.reference == candidate.reference)
-                        .map(|other| other.reason)
-                })
-                .collect::<Option<Vec<_>>>()?;
-            let reason = if reasons.contains(&UnresolvedReason::NoSuchOverride) {
-                UnresolvedReason::NoSuchOverride
-            } else {
-                UnresolvedReason::ModuleNotImported
-            };
-            Some(UnresolvedOverride {
-                reference: candidate.reference.clone(),
-                reason,
-            })
-        })
-        .collect()
-}
-
-// Reject modules left without tests in every mode. The plans must have
-// been compiled from the same input modules.
-fn ensure_every_module_tested(plans: &[(Mode, TestPlan)]) -> Result<(), SuiteError> {
-    let untested: Vec<String> = plans
-        .first()
-        .map(|(_, plan)| plan.modules_without_tests())
-        .unwrap_or_default()
-        .iter()
-        .filter(|module| {
-            plans
-                .iter()
-                .all(|(_, plan)| plan.modules_without_tests().contains(module))
-        })
-        .cloned()
-        .collect();
-    if untested.is_empty() {
-        Ok(())
-    } else {
-        Err(SuiteError::Untested(untested))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::UnresolvedReason;
     use wesl::resolver::VirtualResolver;
 
     fn input<'a>(resolver: &'a VirtualResolver<'a>) -> TestInput<'a> {
@@ -504,7 +307,7 @@ mod tests {
         assert_eq!(compiled.plans[0].1.tests().len(), 0);
         assert_eq!(compiled.plans[1].1.tests().len(), 1);
         match suite(vec![Mode::new("plain")]).compile(&input(&resolver)) {
-            Err(SuiteError::Untested(modules)) => assert_eq!(modules, ["package::tests"]),
+            Err(CompileError::Untested(modules)) => assert_eq!(modules, ["package::tests"]),
             other => panic!("expected an untested module, got {other:?}"),
         }
     }
@@ -538,7 +341,7 @@ mod tests {
         let unresolved = |modes, size_override: &str| match suite(modes, size_override)
             .compile(&input(&resolver))
         {
-            Err(SuiteError::UnresolvedOverrides(unresolved)) => unresolved,
+            Err(CompileError::UnresolvedOverrides(unresolved)) => unresolved,
             other => panic!("expected an unresolved override, got {other:?}"),
         };
         // No match is possible when the only mode disables EXTRA.
@@ -579,19 +382,17 @@ mod tests {
             ],
         };
         let error = suite.compile(&input(&resolver)).unwrap_err();
-        let SuiteError::Compile(failures) = &error else {
-            panic!("expected compile failures, got {error:?}");
+        let CompileError::Modules { errors, unresolved } = &error else {
+            panic!("expected module errors, got {error:?}");
         };
-        assert_eq!(failures.len(), 2);
-        for (_, failure) in failures {
-            let CompileError::Modules { errors, unresolved } = failure else {
-                panic!("expected module errors, got {failure:?}");
-            };
-            assert!(errors[0].diagnostic.contains("has no value"), "{failure}");
-            let references: Vec<_> = unresolved.iter().map(|u| u.reference.to_string()).collect();
-            assert_eq!(references, ["package::tests::NEDED"]);
-            assert_eq!(unresolved[0].reason, UnresolvedReason::NoSuchOverride);
+        let modes: Vec<_> = errors.iter().map(|e| e.mode.as_str()).collect();
+        assert_eq!(modes, ["plain", "extra"]);
+        for failure in errors {
+            assert!(failure.diagnostic.contains("has no value"), "{error}");
         }
+        let references: Vec<_> = unresolved.iter().map(|u| u.reference.to_string()).collect();
+        assert_eq!(references, ["package::tests::NEDED"]);
+        assert_eq!(unresolved[0].reason, UnresolvedReason::NoSuchOverride);
         let text = error.to_string();
         assert!(
             text.starts_with(
@@ -630,11 +431,21 @@ mod tests {
             })
             .unwrap_err();
 
-        let SuiteError::Compile(failures) = &error else {
-            panic!("expected compile errors, got {error:?}");
+        let CompileError::Modules { errors, .. } = &error else {
+            panic!("expected module errors, got {error:?}");
         };
-        let modes: Vec<_> = failures.iter().map(|(mode, _)| mode.as_str()).collect();
-        assert_eq!(modes, ["plain", "extra"]);
+        let failures: Vec<_> = errors
+            .iter()
+            .map(|e| (e.mode.as_str(), e.module.as_str()))
+            .collect();
+        assert_eq!(
+            failures,
+            [
+                ("plain", "package::tests"),
+                ("extra", "package::tests"),
+                ("extra", "package::gated")
+            ]
+        );
         assert_eq!(
             error.to_string(),
             "modes plain, extra: in test module package::tests: \
@@ -693,7 +504,7 @@ mod tests {
         };
         assert!(matches!(
             unset.compile(&input(&resolver)),
-            Err(SuiteError::Compile(_))
+            Err(CompileError::Modules { .. })
         ));
     }
 
@@ -703,7 +514,7 @@ mod tests {
         let invalid = |suite: Suite| {
             matches!(
                 suite.compile(&input(&resolver)),
-                Err(SuiteError::Invalid(_))
+                Err(CompileError::Invalid(_))
             )
         };
         assert!(invalid(Suite {

@@ -1,4 +1,4 @@
-use crate::{UnresolvedOverride, Value};
+use crate::Value;
 use std::sync::Arc;
 
 /// Identifies a test function and the configuration used to run it.
@@ -128,15 +128,17 @@ impl PlannedTest {
     }
 }
 
-/// A collection of compiled tests, with one entry for each test and configuration pair.
-/// Create it with [`compile()`](crate::compile()), then inspect or filter the tests
-/// before executing them with [`Runner::run`](crate::Runner::run).
-/// Creating and inspecting a plan does not require a GPU.
+/// Tests prepared for one shader mode, with an entry for each test function
+/// and applicable configuration. A function tested at several workgroup sizes
+/// has a separate entry for each size.
+///
+/// Obtain plans from [`CompiledSuite::plans`](crate::CompiledSuite::plans).
+/// Inspect or filter them without a GPU, then execute a plan with
+/// [`Runner::run`](crate::Runner::run). A plan may be empty if its mode excludes
+/// all tests.
 #[derive(Clone, Debug)]
 pub struct TestPlan {
     pub(crate) tests: Vec<PlannedTest>,
-    pub(crate) modules_without_tests: Vec<String>,
-    pub(crate) unresolved_overrides: Vec<UnresolvedOverride>,
 }
 
 impl TestPlan {
@@ -151,26 +153,5 @@ impl TestPlan {
     /// Returns tests in execution order, with a separate entry for each configuration.
     pub fn tests(&self) -> &[PlannedTest] {
         &self.tests
-    }
-
-    /// Returns the paths of modules that had no active `test_` functions when compiled,
-    /// in the order supplied in the input. This can happen when `@if` flags disable tests.
-    /// The list is empty unless
-    /// [`CompileOptions::allow_modules_without_tests`](crate::CompileOptions::allow_modules_without_tests)
-    /// is enabled. Removing tests with [`Self::retain`] does not update this list.
-    pub fn modules_without_tests(&self) -> &[String] {
-        &self.modules_without_tests
-    }
-
-    /// Returns configured references with no matching declaration in any test
-    /// module or its imports, along with the reason each failed to match.
-    /// Each reference appears once, in the order first configured.
-    ///
-    /// This list is empty unless
-    /// [`CompileOptions::allow_unresolved_overrides`](crate::CompileOptions::allow_unresolved_overrides)
-    /// was enabled. It describes compilation results; filtering tests with
-    /// [`Self::retain`] does not change it.
-    pub fn unresolved_overrides(&self) -> &[UnresolvedOverride] {
-        &self.unresolved_overrides
     }
 }

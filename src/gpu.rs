@@ -701,7 +701,10 @@ mod tests {
                 ..Default::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .plans
+        .remove(0)
+        .1;
         plan.tests()[0].clone()
     }
 
@@ -839,7 +842,10 @@ mod tests {
             },
             &CompileOptions::default(),
         )
-        .unwrap();
+        .unwrap()
+        .plans
+        .remove(0)
+        .1;
         let test = &plan.tests()[0];
         // The setup step's 256-byte array, not the test's 16-byte one, sets
         // the requirement, since each step is its own dispatch.

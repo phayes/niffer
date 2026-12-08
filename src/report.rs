@@ -325,7 +325,10 @@ mod tests {
             },
             &CompileOptions::default(),
         )
-        .unwrap();
+        .unwrap()
+        .plans
+        .remove(0)
+        .1;
         let status = evaluate(
             &plan.tests()[0],
             &[(-0.0f32).to_bits(), 1.5f32.to_bits(), f32::NAN.to_bits()],

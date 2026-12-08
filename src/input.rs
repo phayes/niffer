@@ -108,15 +108,15 @@ pub struct Configuration {
     pub name: String,
     /// Number of lanes along the X axis. Must be at least one.
     pub workgroup_size: u32,
-    /// Shader constants to set, paired with their values. Use the same type as
-    /// the shader declaration: for example, [`ScalarValue::U32`] for `u32`.
-    /// Floating-point values must be finite. List each override at most once
-    /// across this field and [`Self::size_overrides`].
+    /// Values for shader `override` constants, named by their declaring module
+    /// and constant name. Match the shader's type: for example, use
+    /// [`ScalarValue::U32`] for `u32`. Floating-point values must be finite.
+    /// Set each constant at most once across this field and [`Self::size_overrides`].
     ///
-    /// Tests that do not use a constant are unaffected. Each reference must
-    /// match a declaration in a test module or its imports, even if unused.
-    /// Otherwise compilation fails, unless
-    /// [`CompileOptions::allow_unresolved_overrides`] is enabled.
+    /// A value affects only tests that use the constant. Each reference must
+    /// still match a declaration in a test module or its imports in at least
+    /// one configured mode, or compilation fails. An unused declaration counts
+    /// as a match; the constant need not exist in every mode.
     pub overrides: Vec<(OverrideRef, ScalarValue)>,
     /// Shader constants to set to the lane count in [`Self::workgroup_size`].
     /// Each must be declared as `u32`, `i32`, or `f32`; compilation fails if
@@ -148,10 +148,59 @@ impl Configuration {
     }
 }
 
-/// Controls which configurations tests compile for and which features they can use.
+/// A named shader variant to compile and test.
 ///
-/// By default, both no-argument and workgroup tests use one lane, with no
-/// overrides or enabled features. Add sizes to test cooperation between lanes:
+/// Feature flags select which code WESL includes through `@if` conditions.
+/// Use multiple modes to test different code paths, such as versions with and
+/// without subgroup operations. Each mode produces a separate test plan.
+/// Enabling subgroup operations also requires setting [`Self::enable_subgroups`]:
+///
+/// ```
+/// use niffer::Mode;
+///
+/// let mut subgroups = Mode::new("subgroups");
+/// subgroups.features.insert("subgroups".into(), true);
+/// subgroups.enable_subgroups = true;
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mode {
+    /// Label identifying this variant in reports and compilation errors.
+    /// Must be nonempty and unique among the modes being compiled.
+    pub name: String,
+    /// Flags that select code guarded by WESL `@if` conditions. For example,
+    /// `("extra", true)` includes code marked `@if(extra)`.
+    /// These flags do not enable GPU capabilities; see [`Self::enable_subgroups`].
+    pub features: BTreeMap<String, bool>,
+    /// Allows this mode's shaders to use subgroup operations, which coordinate
+    /// smaller groups of GPU lanes within a workgroup. Defaults to `false`.
+    /// Set any `@if` flags selecting subgroup code separately in [`Self::features`].
+    ///
+    /// When `true`, all tests in this mode require a device with
+    /// `wgpu::Features::SUBGROUP` enabled. The runner skips them if that feature
+    /// is unavailable, even if an individual test does not use subgroup operations.
+    pub enable_subgroups: bool,
+}
+
+impl Mode {
+    /// Creates a shader variant with the given report label, no feature flags
+    /// set, and subgroup operations disabled. Compilation checks that the label
+    /// is nonempty and unique among the supplied modes.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            features: BTreeMap::new(),
+            enable_subgroups: false,
+        }
+    }
+}
+
+/// Selects shader variants and test-run settings for [`compile()`](crate::compile()).
+/// The invocation and workgroup configurations apply to every mode.
+///
+/// The default has one mode named `default`, with no feature flags set and
+/// subgroup operations disabled. All tests run with one GPU lane and no
+/// configured override values. Add workgroup sizes to test cooperation
+/// between lanes:
 ///
 /// ```
 /// use niffer::{CompileOptions, Configuration};
@@ -165,43 +214,24 @@ impl Configuration {
 /// ```
 #[derive(Clone, Debug)]
 pub struct CompileOptions {
+    /// Shader variants to compile, in the order their plans and results appear.
+    /// Supply at least one mode, with nonempty, distinct names. Each input
+    /// module must contain a test enabled in at least one mode, but a mode's
+    /// plan may be empty if its flags exclude all tests.
+    pub modes: Vec<Mode>,
     /// Configuration for tests with no arguments. Its workgroup size must be 1.
     pub invocation: Configuration,
     /// Configurations for tests taking a lane index or a struct of GPU builtins.
     /// Provide at least one configuration when these tests are present.
     pub workgroups: Vec<Configuration>,
-    /// Flags used by WESL `@if` attributes, such as `("subgroups", true)`.
-    pub features: BTreeMap<String, bool>,
-    /// Enables shader subgroup operations. The GPU device must have
-    /// `wgpu::Features::SUBGROUP` enabled. Set any WESL flags separately.
-    pub enable_subgroups: bool,
-    /// Allows compilation to succeed when a module has no active `test_` functions.
-    /// Defaults to `false`. Enable this when, for example, `@if` flags disable all tests
-    /// in a module. Modules without tests are listed in
-    /// [`TestPlan::modules_without_tests`](crate::TestPlan::modules_without_tests).
-    /// When testing several flag combinations, use that list to check that each module
-    /// has tests in at least one combination.
-    pub allow_modules_without_tests: bool,
-    /// Allows configured overrides to have no matching declaration in the
-    /// test modules or their imports. Defaults to `false`: unmatched references
-    /// cause [`CompileError::UnresolvedOverrides`](crate::CompileError::UnresolvedOverrides).
-    ///
-    /// Enable this when compiling several feature flag combinations that may
-    /// disable different overrides with `@if`. Then use
-    /// [`TestPlan::unresolved_overrides`](crate::TestPlan::unresolved_overrides)
-    /// to check that each reference matches in at least one combination.
-    pub allow_unresolved_overrides: bool,
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
         Self {
+            modes: vec![Mode::new("default")],
             invocation: Configuration::new("invocation", 1),
             workgroups: vec![Configuration::new("workgroup_size=1", 1)],
-            features: BTreeMap::new(),
-            enable_subgroups: false,
-            allow_modules_without_tests: false,
-            allow_unresolved_overrides: false,
         }
     }
 }

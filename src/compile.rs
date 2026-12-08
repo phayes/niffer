@@ -1,6 +1,6 @@
 use crate::{
-    CompileOptions, Configuration, OverrideRef, PlannedTest, ScalarValue, TestId, TestInput,
-    TestPlan, Value, ValueShape, expectation,
+    CompileOptions, CompiledSuite, Configuration, Mode, OverrideRef, PlannedTest, ScalarValue,
+    TestId, TestInput, TestPlan, Value, ValueShape, expectation,
     plan::{Step, TestBuffer},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -61,6 +61,8 @@ impl UnresolvedOverride {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("in test module {module}: {diagnostic}")]
 pub struct ModuleError {
+    /// Label of the shader variant that failed to compile, from [`Mode::name`].
+    pub mode: String,
     /// Test module being compiled when the problem occurred, such as `package::arithmetic`.
     pub module: String,
     /// Description of the compilation problem, including details from the compiler.
@@ -90,68 +92,75 @@ pub struct SourceLocation {
     pub column: usize,
 }
 
-/// An error from [`compile()`] that prevented creation of a test plan.
+/// A compilation failure from [`compile()`] or [`crate::Suite::compile`].
+/// No compiled suite is returned, even if some modules or modes succeeded.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CompileError {
-    /// Invalid inputs or settings prevented compilation from starting.
-    /// Contains a description of what needs to be corrected.
+    /// Inputs or settings are invalid, such as duplicate mode names or a zero
+    /// lane count. Contains a message explaining what to correct.
     #[error("{0}")]
     Invalid(String),
-    /// Test modules failed to compile. Unmatched override references are
-    /// included when they can be checked, to help identify possible typos.
-    /// Displaying the error lists these references first, then combines
-    /// identical compilation messages and names the affected modules.
-    #[error("{}", self.messages().join("\n"))]
+    /// One or more test modules failed to compile.
+    /// The error's display text names the affected modes and modules and groups
+    /// repeated problems. It lists known unmatched override references first,
+    /// since a misspelled constant name may explain a compilation failure.
+    #[error("{}", module_messages(errors, unresolved))]
     Modules {
-        /// The first compilation problem in each failing test module or its
-        /// imports, in the order the test modules were supplied.
+        /// One error per failing module and mode: the first problem found in
+        /// that module or its imports. Ordered by the supplied modes, then by
+        /// the input modules within each mode.
         errors: Vec<ModuleError>,
-        /// Configured module paths and names with no matching shader
-        /// `override` declaration in any test module or its imports. A typo
-        /// can leave an override (a constant set per test run) without a value
-        /// and cause compilation to fail.
+        /// Configured override references with no matching declaration in any
+        /// test module or its imports across all modes. Check their module
+        /// paths, constant names, and the declarations' `@if` conditions.
         ///
-        /// Included even when [`CompileOptions::allow_unresolved_overrides`]
-        /// is enabled. Empty if any module failed before these references
-        /// could be checked, because that module might contain a match.
+        /// An empty list does not always mean every reference matched: none
+        /// are reported if a failure prevented checking any module in any mode.
         unresolved: Vec<UnresolvedOverride>,
     },
-    /// The modules compiled, but these configured references matched no
-    /// declaration in any test module or its imports. References appear once
-    /// each, in the order first configured.
-    #[error("{}", self.messages().join("\n"))]
+    /// Input module names, in input order, with no `test_` functions enabled
+    /// in any configured mode. Add tests or adjust the modes' `@if` flags to
+    /// include existing tests. Imported test functions do not count.
+    #[error("test module(s) {0:?} have no test_ functions under any mode")]
+    Untested(Vec<String>),
+    /// Compilation otherwise succeeded, but these configured override
+    /// references matched no declaration in any test module or its imports
+    /// in any mode. Each reference appears once, in the order first configured.
+    /// Check the declaring module path, constant name, and any `@if` conditions
+    /// that could exclude the declaration.
+    #[error("{}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))]
     UnresolvedOverrides(Vec<UnresolvedOverride>),
 }
 
-impl CompileError {
-    // Return the invalid-input message unchanged, or group identical module
-    // problems into messages that name all affected test modules.
-    pub(crate) fn messages(&self) -> Vec<String> {
-        match self {
-            Self::Invalid(message) => vec![message.clone()],
-            // Show unmatched references first: a typo may explain a compilation error.
-            Self::Modules { errors, unresolved } => unresolved
-                .iter()
-                .map(ToString::to_string)
-                .chain(grouped_messages(
-                    errors
-                        .iter()
-                        .map(|error| (error.module.as_str(), error.diagnostic.clone())),
-                    "in test module",
-                    "in test modules",
-                ))
-                .collect(),
-            Self::UnresolvedOverrides(unresolved) => {
-                unresolved.iter().map(ToString::to_string).collect()
-            }
-        }
-    }
+// Group identical diagnostics by module within each mode, then combine modes
+// only when both the diagnostic and affected module list match. Show unmatched
+// override references first to highlight possible causes of compilation errors.
+// Entries in `errors` must be consecutive for each mode, as returned by `compile()`.
+fn module_messages(errors: &[ModuleError], unresolved: &[UnresolvedOverride]) -> String {
+    let mut modes: Vec<&str> = errors.iter().map(|error| error.mode.as_str()).collect();
+    modes.dedup();
+    let messages = modes.into_iter().flat_map(|mode| {
+        let modules = errors
+            .iter()
+            .filter(move |error| error.mode == mode)
+            .map(|error| (error.module.as_str(), error.diagnostic.clone()));
+        unresolved
+            .iter()
+            .map(ToString::to_string)
+            .chain(grouped_messages(
+                modules,
+                "in test module",
+                "in test modules",
+            ))
+            .map(move |message| (mode, message))
+    });
+    grouped_messages(messages, "mode", "modes").join("\n")
 }
 
 // Group identical messages and prefix each with its module or mode names,
 // using the singular prefix for one name and the plural prefix for several.
 // For example: `in test modules a, b: message`. Keep first-appearance order.
-pub(crate) fn grouped_messages<'a>(
+fn grouped_messages<'a>(
     pairs: impl IntoIterator<Item = (&'a str, String)>,
     singular: &str,
     plural: &str,
@@ -172,87 +181,109 @@ pub(crate) fn grouped_messages<'a>(
         .collect()
 }
 
-/// Compiles the requested test modules into a plan without using a GPU.
+/// Prepares tests in every requested shader mode without using a GPU or running tests.
 ///
-/// Supply sources and imports through [`TestInput::resolver`], and choose
-/// workgroup sizes and features with [`CompileOptions`]. See the
-/// [crate example](crate#compiling-and-running-from-rust) for setup.
+/// Pass the test module paths and a source resolver in `input`, and select modes
+/// and test configurations in `options`. The returned [`CompiledSuite`] contains
+/// one plan per mode, in the supplied order. A plan can be empty if that mode's
+/// flags exclude all tests. See the [crate example](crate#compiling-and-running-from-rust).
 ///
 /// # Input requirements
 ///
-/// - Supply at least one module, with no duplicates.
-/// - Each module must contain a test unless
-///   [`CompileOptions::allow_modules_without_tests`] is enabled.
-/// - Sources, signatures, expectations, and configurations must be valid.
+/// - Supply at least one test module, with no duplicate paths.
+/// - Supply at least one mode, with nonempty, distinct names.
+/// - Each input module must declare a test enabled in at least one mode.
+/// - Each configured override reference must match a declaration in a test
+///   module or its imports in at least one mode, even if no test uses it.
+/// - Shader code and test declarations included by each mode must be valid,
+///   as must the supplied configurations.
 ///
 /// # Errors
 ///
-/// Returns [`CompileError::Invalid`] for invalid inputs or settings, and
-/// [`CompileError::Modules`] for shader or test declaration errors. Module
-/// errors follow input order and include the first problem found in each
-/// failing module. No plan is returned if any module fails. When all modules
-/// could be checked for matching declarations, the error also lists unmatched
-/// override references: a typo can leave a shader constant without a value
-/// and cause compilation to fail.
+/// No suite is returned on failure. If several kinds of problem are present,
+/// the first applicable error below is returned:
 ///
-/// Returns [`CompileError::UnresolvedOverrides`] if a configured reference has
-/// no matching `override` declaration in any test module or its imports under
-/// the selected feature flags. Set [`CompileOptions::allow_unresolved_overrides`]
-/// to record these references in the returned plan instead.
+/// - [`CompileError::Invalid`]: input paths or settings are invalid.
+/// - [`CompileError::Modules`]: a module or its imports failed to compile.
+///   Includes the first problem for each failing module in each mode, and
+///   unmatched override references when all modules could be checked for them.
+/// - [`CompileError::Untested`]: an input module has no tests enabled in any mode.
+/// - [`CompileError::UnresolvedOverrides`]: a configured override reference
+///   has no matching declaration in any mode.
 ///
-/// Successful compilation does not guarantee that a GPU can run the plan; use
-/// [`crate::Runner::check_limits`] to check device limits before execution.
-pub fn compile(input: &TestInput<'_>, options: &CompileOptions) -> Result<TestPlan, CompileError> {
+/// Compilation does not check whether a GPU can run the tests. Use
+/// [`crate::Runner::check_limits`] to check each planned test's device requirements,
+/// or run the suite and inspect its report for errors and skips.
+pub fn compile(
+    input: &TestInput<'_>,
+    options: &CompileOptions,
+) -> Result<CompiledSuite, CompileError> {
     validate_options(input, options).map_err(|e| CompileError::Invalid(format!("{e:#}")))?;
-    let mut compiler_options = wesl::CompileOptions {
-        keep_main: true,
-        ..Default::default()
-    };
-    for (name, &enabled) in &options.features {
-        compiler_options.features.set(name, enabled);
+
+    // Resolve each module and its imports using the mode's feature flags.
+    // Keep resolver calls sequential: resolvers need not support concurrent access.
+    let mut linked = Vec::new();
+    for (index, mode) in options.modes.iter().enumerate() {
+        let mut compiler_options = wesl::CompileOptions {
+            keep_main: true,
+            ..Default::default()
+        };
+        for (name, &enabled) in &mode.features {
+            compiler_options.features.set(name, enabled);
+        }
+        let compiler = wesl::Compiler::new_with_resolver(compiler_options, input.resolver);
+        for path in &input.modules {
+            linked.push((index, path.to_string(), link(&compiler, path)));
+        }
     }
-    let compiler = wesl::Compiler::new_with_resolver(compiler_options, input.resolver);
 
-    // Combine each module with its imports. Use one thread because source
-    // resolvers need not support concurrent calls.
-    let linked: Vec<_> = input
-        .modules
-        .iter()
-        .map(|path| (path.to_string(), link(&compiler, path)))
-        .collect();
-
-    // Validate each module with its imports and compile its test configurations.
-    // Modules can be processed in parallel now that sources have been resolved.
-    let compiled: Vec<_> = linked
+    // Compile the resolved modules in parallel; this stage no longer calls
+    // the resolver. Collect results in the original mode and module order.
+    let outcomes: Vec<_> = linked
         .into_par_iter()
-        .map(|(name, linked)| {
+        .map(|(index, module, linked)| {
             let outcome = match linked {
-                Ok(linked) => compile_module(linked, &name, options),
+                Ok(linked) => compile_module(linked, &module, options, &options.modes[index]),
                 Err(error) => ModuleOutcome {
                     overrides: None,
                     result: Err(error),
                 },
             };
-            (name, outcome)
+            (index, module, outcome)
         })
         .collect();
 
-    // Preserve input order for both tests and errors. Any module failure
-    // prevents returning a plan, but does not hide failures in other modules.
-    let mut tests = Vec::new();
-    let mut modules_without_tests = Vec::new();
+    // A match in any module or mode satisfies an override reference. Report
+    // missing matches only if every lookup completed; an unchecked module
+    // could contain a declaration that would satisfy the reference.
+    let unresolved = outcomes
+        .iter()
+        .map(|(_, _, outcome)| outcome.overrides.as_deref())
+        .collect::<Option<Vec<_>>>()
+        .map(unresolved_overrides)
+        .unwrap_or_default();
+
+    // Build one plan per mode and collect all module failures, in mode order
+    // and then input order.
+    // Track modules with tests across modes so a module may be empty in one
+    // mode as long as it contributes tests in another.
+    let mut plans: Vec<_> = options
+        .modes
+        .iter()
+        .map(|mode| (mode.clone(), TestPlan { tests: Vec::new() }))
+        .collect();
+    let mut tested = BTreeSet::new();
     let mut errors = Vec::new();
-    let mut resolutions = Vec::new();
-    for (module, ModuleOutcome { overrides, result }) in compiled {
-        resolutions.push(overrides);
-        match result {
-            Ok(module_tests) => {
-                if module_tests.is_empty() {
-                    modules_without_tests.push(module);
+    for (index, module, outcome) in outcomes {
+        match outcome.result {
+            Ok(tests) => {
+                if !tests.is_empty() {
+                    tested.insert(module);
                 }
-                tests.extend(module_tests);
+                plans[index].1.tests.extend(tests);
             }
             Err(error) => errors.push(ModuleError {
+                mode: options.modes[index].name.clone(),
                 module,
                 diagnostic: format!("{error:#}"),
                 location: error
@@ -261,27 +292,22 @@ pub fn compile(input: &TestInput<'_>, options: &CompileOptions) -> Result<TestPl
             }),
         }
     }
-
-    // A reference only needs to match in one test module or its imports.
-    // If any module failed before references could be checked, it might
-    // contain a match, so do not report unmatched references.
-    let unresolved = resolutions
-        .iter()
-        .map(|overrides| overrides.as_deref())
-        .collect::<Option<Vec<_>>>()
-        .map(unresolved_overrides)
-        .unwrap_or_default();
     if !errors.is_empty() {
         return Err(CompileError::Modules { errors, unresolved });
     }
-    if !unresolved.is_empty() && !options.allow_unresolved_overrides {
+    let untested: Vec<_> = input
+        .modules
+        .iter()
+        .map(ToString::to_string)
+        .filter(|module| !tested.contains(module))
+        .collect();
+    if !untested.is_empty() {
+        return Err(CompileError::Untested(untested));
+    }
+    if !unresolved.is_empty() {
         return Err(CompileError::UnresolvedOverrides(unresolved));
     }
-    Ok(TestPlan {
-        tests,
-        modules_without_tests,
-        unresolved_overrides: unresolved,
-    })
+    Ok(CompiledSuite { plans })
 }
 
 // Collect references with no match in any group, preserving first-seen order.
@@ -650,6 +676,15 @@ fn link<R: wesl::resolver::Resolver>(
 
 fn validate_options(input: &TestInput<'_>, options: &CompileOptions) -> Result<()> {
     ensure!(!input.modules.is_empty(), "no test modules supplied");
+    ensure!(!options.modes.is_empty(), "a suite needs at least one mode");
+    let mut modes = BTreeSet::new();
+    for mode in &options.modes {
+        ensure!(
+            !mode.name.is_empty() && modes.insert(&mode.name),
+            "mode names must be nonempty and unique: {:?}",
+            mode.name
+        );
+    }
     let mut modules = BTreeSet::new();
     for module in &input.modules {
         ensure!(
@@ -1172,12 +1207,14 @@ struct Annotated {
     resolved: Vec<(OverrideRef, Resolution)>,
 }
 
-// Compiles a test module and its imports, preserving completed override
-// lookup results even when test planning fails.
+// Prepare tests from a module already resolved with this mode's feature flags.
+// Keep completed override lookups even if planning fails, so the final error
+// can also identify unmatched references. No enabled tests yields an empty list.
 fn compile_module(
     mut linked_module: Linked,
     module_name: &str,
     options: &CompileOptions,
+    mode: &Mode,
 ) -> ModuleOutcome {
     let annotated = match annotate(&mut linked_module, options) {
         Ok(annotated) => annotated,
@@ -1201,7 +1238,7 @@ fn compile_module(
         .collect();
     ModuleOutcome {
         overrides: Some(overrides),
-        result: plan_module(&linked_module, annotated, module_name, options),
+        result: plan_module(&linked_module, annotated, module_name, options, mode),
     }
 }
 
@@ -1330,13 +1367,15 @@ fn annotate(linked_module: &mut Linked, options: &CompileOptions) -> Result<Anno
     })
 }
 
-// Builds and validates the test shader, then creates a planned test for each
-// test function and its applicable configurations.
+// Discover enabled tests and prepare each for its applicable configurations,
+// validating the generated shader with this mode's subgroup setting. Return
+// an empty list if the module declares no enabled tests.
 fn plan_module(
     linked_module: &Linked,
     annotated: Annotated,
     module_name: &str,
     options: &CompileOptions,
+    mode: &Mode,
 ) -> Result<Vec<PlannedTest>> {
     let Annotated {
         linked,
@@ -1453,13 +1492,9 @@ fn plan_module(
             setup,
         });
     }
-    if cases.is_empty() && options.allow_modules_without_tests {
+    if cases.is_empty() {
         return Ok(Vec::new());
     }
-    ensure!(
-        !cases.is_empty(),
-        "test module {module_name} has no test_ functions"
-    );
     ensure!(
         !options.workgroups.is_empty() || cases.iter().all(|c| !c.argument.is_workgroup()),
         "workgroup tests require at least one configuration"
@@ -1475,7 +1510,7 @@ fn plan_module(
         harness: Some(&harness),
     };
     let module = parse_mapped(&wgsl, &mapping)?;
-    let info = validate_with_subgroups(&module, options.enable_subgroups).map_err(|error| {
+    let info = validate_with_subgroups(&module, mode.enable_subgroups).map_err(|error| {
         let span = error.spans().next().map(|(span, _)| *span);
         let entry_point = match error.as_inner() {
             naga::valid::ValidationError::EntryPoint { name, .. } => Some(name.as_str()),
@@ -1558,7 +1593,7 @@ fn plan_module(
                 workgroup_size: config.workgroup_size,
                 required: config.required,
                 workgroup_storage_bytes,
-                enable_subgroups: options.enable_subgroups,
+                enable_subgroups: mode.enable_subgroups,
                 expected: case.expected.clone(),
                 wgsl: wgsl.clone(),
                 entry_point: entry.entry_point.clone(),

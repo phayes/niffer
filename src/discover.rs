@@ -294,7 +294,10 @@ mod tests {
             },
             &CompileOptions::default(),
         )
-        .unwrap();
+        .unwrap()
+        .plans
+        .remove(0)
+        .1;
         let functions: Vec<_> = plan
             .tests()
             .iter()

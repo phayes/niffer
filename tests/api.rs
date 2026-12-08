@@ -1,6 +1,6 @@
 use niffer::{
-    CompileOptions, Component, Configuration, ScalarValue as S, SkipReason, Status, TestInput,
-    ValueShape, wesl,
+    CompileOptions, Component, Configuration, Mode, ScalarValue as S, SkipReason, Status,
+    TestInput, ValueShape, wesl,
 };
 use wesl::resolver::VirtualResolver;
 
@@ -22,6 +22,22 @@ fn compile_with(
         },
         options,
     )
+    .map(only_plan)
+}
+
+// Extract the single expected plan; panic if the suite has any other number of modes.
+fn only_plan(mut compiled: niffer::CompiledSuite) -> niffer::TestPlan {
+    assert_eq!(compiled.plans.len(), 1);
+    compiled.plans.remove(0).1
+}
+
+// Create a named shader variant with these flags; leave subgroup operations disabled.
+fn mode(name: &str, features: &[(&str, bool)]) -> Mode {
+    let mut mode = Mode::new(name);
+    for &(feature, enabled) in features {
+        mode.features.insert(feature.into(), enabled);
+    }
+    mode
 }
 
 // Extract the single module error expected by these tests. Panic for invalid
@@ -147,11 +163,16 @@ fn invalid_expectations_and_signatures_fail_during_compilation() {
         "@expects(array<u32, 3>(1u, 2u, 3u)) fn test_bad() -> array<u32, 2> { return array<u32, 2>(); }",
         "@expects(array<u32, 2>(1u, 2u)) fn test_bad() -> array<i32, 2> { return array<i32, 2>(); }",
         "@expects(array(vec2u(1u))) fn test_bad() -> array<vec2u, 1> { return array<vec2u, 1>(); }",
-        "fn helper() -> bool { return true; }",
     ] {
         let error = module_error(compile(source).unwrap_err());
         assert_eq!(error.module, "package::tests");
     }
+    // Valid helper functions are not tests. With no test_ function in any mode,
+    // compilation reports Untested rather than a shader declaration error.
+    assert_eq!(
+        compile("fn helper() -> bool { return true; }").unwrap_err(),
+        niffer::CompileError::Untested(vec!["package::tests".into()])
+    );
 }
 
 #[test]
@@ -258,11 +279,76 @@ fn a_problem_shared_by_several_modules_is_displayed_once() {
     assert_eq!(
         error.to_string(),
         format!(
-            "in test modules package::a, package::b: {shared}\n\
-             in test module package::own: in `test_own` of package::own (package::own:1:1)\n\
+            "mode default: in test modules package::a, package::b: {shared}\n\
+             mode default: in test module package::own: in `test_own` of package::own (package::own:1:1)\n\
              test_own: test functions require @expects(...)"
         )
     );
+}
+
+#[test]
+fn problems_are_grouped_by_module_within_a_mode_then_across_modes() {
+    // The library module package::shared has a syntax error. package::a always
+    // imports it; package::b refers to it only in the extra mode. That mode
+    // also enables a test in package::own without the required @expects attribute.
+    let sources = [
+        ("package::shared", "fn broken( -> u32 { return 1u; }"),
+        (
+            "package::a",
+            "import package::shared::broken; @expects(1u) fn test_a() -> u32 { return broken(); }",
+        ),
+        (
+            "package::b",
+            "@if(extra) fn uses() -> u32 { return package::shared::broken(); }
+             @expects(1u) fn test_b() -> u32 { return 1u; }",
+        ),
+        (
+            "package::own",
+            "@expects(1u) fn test_own() -> u32 { return 1u; }
+             @if(extra) fn test_gated() -> u32 { return 1u; }",
+        ),
+    ];
+    let mut resolver = VirtualResolver::new();
+    for (path, source) in sources {
+        resolver.add_module(path.parse().unwrap(), source.into());
+    }
+    // Compile the given test modules; package::shared is only ever imported.
+    let compile_modules = |modules: &[&str]| {
+        niffer::compile(
+            &TestInput {
+                resolver: &resolver,
+                modules: modules.iter().map(|path| path.parse().unwrap()).collect(),
+            },
+            &CompileOptions {
+                modes: vec![mode("plain", &[]), mode("extra", &[("extra", true)])],
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+    };
+    let error = compile_modules(&["package::a", "package::b", "package::own"]);
+    let niffer::CompileError::Modules { errors, .. } = &error else {
+        panic!("expected module errors, got {error:?}");
+    };
+    let shared = &errors[0].diagnostic;
+    assert!(shared.contains("fn broken( ->"), "{shared}");
+    // Keep separate messages for the modes: the same syntax error affects
+    // only package::a in plain, but both package::a and package::b in extra.
+    let gated = "mode extra: in test module package::own: \
+         in `test_gated` of package::own (package::own:2:14)\n\
+         test_gated: test functions require @expects(...)";
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "mode plain: in test module package::a: {shared}\n\
+             mode extra: in test modules package::a, package::b: {shared}\n\
+             {gated}"
+        )
+    );
+
+    // With only package::own as input, the message should name only the failing extra mode.
+    let error = compile_modules(&["package::own"]);
+    assert_eq!(error.to_string(), gated);
 }
 
 #[test]
@@ -395,6 +481,7 @@ fn imported_tests_are_not_discovered_and_attributes_survive_linking() {
         },
         &CompileOptions::default(),
     )
+    .map(only_plan)
     .unwrap();
     assert_eq!(plan.tests().len(), 1);
     assert_eq!(plan.tests()[0].id().function, "test_root");
@@ -406,8 +493,10 @@ fn conditional_tests_and_harness_names_do_not_collide() {
         @if(extra) @expects(3u) fn test_extra() -> u32 { return 3u; }
         @expects(true) fn test_base() -> bool { return niffer_test_harness_main_0(); }";
     assert_eq!(compile(source).unwrap().tests().len(), 1);
-    let mut options = CompileOptions::default();
-    options.features.insert("extra".into(), true);
+    let options = CompileOptions {
+        modes: vec![mode("extra", &[("extra", true)])],
+        ..Default::default()
+    };
     assert_eq!(compile_with(source, &options).unwrap().tests().len(), 2);
 }
 
@@ -881,10 +970,11 @@ fn builtin_context_is_forwarded_without_library_specific_names() {
         @if(!subgroups) { return input.index; }
     }";
     for enabled in [false, true] {
+        let mut subgroups = mode("subgroups", &[("subgroups", enabled)]);
+        subgroups.enable_subgroups = enabled;
         let options = CompileOptions {
+            modes: vec![subgroups.clone()],
             workgroups: vec![Configuration::new("seven", 7)],
-            features: [("subgroups".to_owned(), enabled)].into(),
-            enable_subgroups: enabled,
             ..Default::default()
         };
         let plan = compile_with(source, &options).unwrap();
@@ -894,8 +984,11 @@ fn builtin_context_is_forwarded_without_library_specific_names() {
         assert!(test.wgsl().contains("ctx.index * 1u"));
         assert_eq!(test.wgsl().contains("@builtin(subgroup_id)"), enabled);
         if enabled {
+            // Keep subgroup code selected by the WESL flag, but disable permission
+            // to use subgroup operations. Compilation should reject the shader.
+            subgroups.enable_subgroups = false;
             let disabled = CompileOptions {
-                enable_subgroups: false,
+                modes: vec![subgroups],
                 ..options
             };
             assert!(compile_with(source, &disabled).is_err());
@@ -973,6 +1066,7 @@ fn pipeline_overrides_resolve_imports_ids_and_types() {
         },
         &CompileOptions::default(),
     )
+    .map(only_plan)
     .unwrap();
     let pool = wesl::Mangler::mangle(
         &wesl::mangler::EscapeMangler,
@@ -1061,24 +1155,49 @@ fn pipeline_override_misuse_fails_during_compilation() {
 }
 
 #[test]
-fn modules_without_tests_are_listed_only_when_allowed() {
+fn modules_need_tests_in_at_least_one_mode() {
     let source = "@if(extra) @expects(1u) fn test_extra() -> u32 { return 1u; }";
-    assert!(
-        module_error(compile(source).unwrap_err())
-            .diagnostic
-            .contains("has no test_ functions")
-    );
-    let mut options = CompileOptions {
-        allow_modules_without_tests: true,
-        ..Default::default()
+    let compile_modes = |modes| {
+        compile_modes(
+            &[("package::tests", source)],
+            &CompileOptions {
+                modes,
+                ..Default::default()
+            },
+        )
     };
-    let plan = compile_with(source, &options).unwrap();
-    assert!(plan.tests().is_empty());
-    assert_eq!(plan.modules_without_tests(), ["package::tests"]);
-    options.features.insert("extra".into(), true);
-    let plan = compile_with(source, &options).unwrap();
-    assert_eq!(plan.tests().len(), 1);
-    assert!(plan.modules_without_tests().is_empty());
+    // This module contributes no tests in plain, but its test in extra satisfies
+    // the requirement. Compiling plain alone must report the module as untested.
+    let compiled =
+        compile_modes(vec![mode("plain", &[]), mode("extra", &[("extra", true)])]).unwrap();
+    assert!(compiled.plans[0].1.tests().is_empty());
+    assert_eq!(compiled.plans[1].1.tests().len(), 1);
+    assert_eq!(
+        compile_modes(vec![mode("plain", &[])]).unwrap_err(),
+        niffer::CompileError::Untested(vec!["package::tests".into()])
+    );
+}
+
+// Register each source in an in-memory resolver and compile all supplied paths
+// as test modules, in order. Imports must also resolve from these sources.
+fn compile_modes(
+    sources: &[(&str, &str)],
+    options: &CompileOptions,
+) -> Result<niffer::CompiledSuite, niffer::CompileError> {
+    let mut resolver = VirtualResolver::new();
+    for &(path, source) in sources {
+        resolver.add_module(path.parse().unwrap(), source.to_owned().into());
+    }
+    niffer::compile(
+        &TestInput {
+            resolver: &resolver,
+            modules: sources
+                .iter()
+                .map(|(path, _)| path.parse().unwrap())
+                .collect(),
+        },
+        options,
+    )
 }
 
 #[test]
@@ -1145,6 +1264,7 @@ fn compile_overrides(
         },
         &options,
     )
+    .map(only_plan)
 }
 
 #[test]
@@ -1163,7 +1283,6 @@ fn configuration_overrides_resolve_by_declaring_module() {
         ];
     })
     .unwrap();
-    assert!(plan.unresolved_overrides().is_empty());
     let size = wesl::Mangler::mangle(
         &wesl::mangler::EscapeMangler,
         &"package::lib".parse().unwrap(),
@@ -1229,14 +1348,35 @@ fn configuration_overrides_that_match_nothing_are_errors() {
         text.contains("no test module imports from `package::nowhere`"),
         "{text}"
     );
+}
 
-    // Allowing unmatched references records them in the plan instead of returning an error.
-    let plan = compile_overrides(|options| {
-        unmatched(options);
-        options.allow_unresolved_overrides = true;
-    })
-    .unwrap();
-    assert_eq!(plan.unresolved_overrides(), unresolved.as_slice());
+#[test]
+fn configuration_overrides_need_a_match_in_at_least_one_mode() {
+    use niffer::{CompileError, UnresolvedReason};
+    // The reference matches EXTRA only in the extra mode. That single match
+    // is enough for both modes to compile; plain alone must reject the reference.
+    let sources = [(
+        "package::tests",
+        "@if(extra) override EXTRA: u32 = 1u; @expects(1u) fn test_one() -> u32 { return 1u; }",
+    )];
+    let compile_modes = |modes| {
+        let mut options = CompileOptions {
+            modes,
+            ..Default::default()
+        };
+        options.workgroups[0].size_overrides = vec!["package::tests::EXTRA".parse().unwrap()];
+        compile_modes(&sources, &options)
+    };
+    let compiled =
+        compile_modes(vec![mode("plain", &[]), mode("extra", &[("extra", true)])]).unwrap();
+    assert_eq!(compiled.plans.len(), 2);
+    let error = compile_modes(vec![mode("plain", &[])]).unwrap_err();
+    let CompileError::UnresolvedOverrides(unresolved) = &error else {
+        panic!("expected unresolved overrides, got {error:?}");
+    };
+    assert_eq!(unresolved.len(), 1);
+    assert_eq!(unresolved[0].reference.to_string(), "package::tests::EXTRA");
+    assert_eq!(unresolved[0].reason, UnresolvedReason::NoSuchOverride);
 }
 
 #[test]
@@ -1257,7 +1397,7 @@ fn unmatched_overrides_are_listed_with_the_module_errors_they_may_cause() {
     assert_eq!(unresolved[0].reference.to_string(), "package::lib::SIZ");
     let text = error.to_string();
     assert!(
-        text.starts_with("override `package::lib::SIZ` was not set: "),
+        text.starts_with("mode default: override `package::lib::SIZ` was not set: "),
         "{text}"
     );
 
@@ -1288,6 +1428,61 @@ fn unmatched_overrides_are_listed_with_the_module_errors_they_may_cause() {
         panic!("expected module errors, got {error:?}");
     };
     assert_eq!(errors.len(), 2);
+    assert!(unresolved.is_empty(), "{error}");
+
+    // An incomplete lookup in any mode prevents reporting unmatched overrides
+    // for the whole suite. Here, enabling broken makes package::gated refer to
+    // a missing module, so its override declarations cannot all be checked.
+    resolver.add_module(
+        "package::gated".parse().unwrap(),
+        "@if(broken) fn g() -> u32 { return package::nowhere::f(); }
+         @expects(1u) fn test_gated() -> u32 { return 1u; }"
+            .into(),
+    );
+    let compile_modes = |modes| {
+        niffer::compile(
+            &TestInput {
+                resolver: &resolver,
+                modules: vec![
+                    "package::root".parse().unwrap(),
+                    "package::gated".parse().unwrap(),
+                ],
+            },
+            &CompileOptions {
+                modes,
+                ..options.clone()
+            },
+        )
+        .unwrap_err()
+    };
+    // In plain, all override lookups complete, so the misspelled SIZ is reported.
+    // Adding broken makes a lookup incomplete and suppresses that report.
+    let error = compile_modes(vec![mode("plain", &[])]);
+    let CompileError::Modules { errors, unresolved } = &error else {
+        panic!("expected module errors, got {error:?}");
+    };
+    assert_eq!(errors.len(), 1);
+    assert_eq!(unresolved.len(), 1, "{error}");
+    let error = compile_modes(vec![
+        mode("plain", &[]),
+        mode("broken", &[("broken", true)]),
+    ]);
+    let CompileError::Modules { errors, unresolved } = &error else {
+        panic!("expected module errors, got {error:?}");
+    };
+    let failures: Vec<_> = errors
+        .iter()
+        .map(|e| (e.mode.as_str(), e.module.as_str()))
+        .collect();
+    assert_eq!(
+        failures,
+        [
+            ("plain", "package::root"),
+            ("broken", "package::root"),
+            ("broken", "package::gated")
+        ]
+    );
+    assert!(errors[2].diagnostic.contains("nowhere"), "{error}");
     assert!(unresolved.is_empty(), "{error}");
 }
 

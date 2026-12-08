@@ -154,16 +154,21 @@
 //!
 //! ### Subgroup operations
 //!
-//! Subgroup operations coordinate smaller groups of lanes within a workgroup.
-//! To test them through the Rust API:
+//! Subgroup operations let smaller groups of lanes within a workgroup exchange
+//! values and coordinate work. To test shader code that uses them:
 //!
-//! 1. Set [`CompileOptions::enable_subgroups`].
-//! 2. Set any WESL conditional flags separately in [`CompileOptions::features`].
-//! 3. Use a device with `wgpu::Features::SUBGROUP` enabled. [`Runner::new`]
-//!    enables this feature when the GPU supports it.
+//! 1. Set [`Mode::enable_subgroups`] to `true` for the relevant mode in
+//!    [`CompileOptions::modes`] or [`Suite::modes`].
+//! 2. If the code is guarded by a WESL condition such as `@if(subgroups)`,
+//!    also set that flag to `true` in [`Mode::features`]. The flag selects
+//!    shader code; `enable_subgroups` allows that code to use subgroup operations.
+//! 3. Run with a device that has `wgpu::Features::SUBGROUP` enabled.
+//!    [`Runner::new`] enables it automatically when the GPU supports it.
 //!
-//! For suites, set [`Mode::enable_subgroups`]. On a device without subgroup
-//! support enabled, all tests in that mode are skipped, even at required sizes.
+//! Without that device feature, the runner skips every test in a mode with
+//! `enable_subgroups` set, even tests that do not use subgroup operations and
+//! tests at required sizes. Add a separate mode with subgroup operations
+//! disabled to test a fallback version of your shader.
 //!
 //! ## Pipeline overrides
 //!
@@ -250,12 +255,13 @@
 //!
 //! # Compiling and running from Rust
 //!
-//! A WESL resolver supplies source text for modules and their imports. This
-//! example uses a [`wesl::resolver::VirtualResolver`] to store source in memory.
-//! It compiles one plan, opens a GPU, and checks the returned report.
+//! Tell niffer which modules contain tests and provide a resolver: an object
+//! that supplies source text for those modules and their imports. This example
+//! stores source in memory with [`wesl::resolver::VirtualResolver`]. It compiles
+//! one default shader mode, runs the tests on a GPU, and checks the results.
 //!
 //! ```no_run
-//! use niffer::{compile, CompileOptions, Runner, TestInput};
+//! use niffer::{compile, CompileOptions, Filter, Runner, TestInput};
 //! use niffer::wesl::resolver::VirtualResolver;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -271,33 +277,36 @@
 //!     resolver: &resolver,
 //!     modules: vec!["package::arithmetic".parse()?],
 //! };
-//! let plan = compile(&input, &CompileOptions::default())?;
-//! // Select a GPU and run the compiled tests, waiting for their results.
-//! let report = Runner::new()?.run(&plan);
-//! // Execution errors are recorded in the report alongside test failures.
+//! let compiled = compile(&input, &CompileOptions::default())?;
+//! // Open a GPU and run all tests; the default filter excludes none.
+//! let report = compiled.run(&Runner::new()?, &Filter::default());
+//! // Fail if any test failed or errored. Skipped tests still count as success.
 //! assert!(report.is_success(), "{report:#?}");
 //! # Ok(())
 //! # }
 //! ```
 //!
 //! Compilation validates the shader and how its tests are declared. Run the
-//! plan to check actual results. [`Runner::new`] selects a GPU and returns an
+//! tests to check actual results. [`Runner::new`] selects a GPU and returns an
 //! error if none is available. To use an existing GPU device, call
 //! [`Runner::from_device`].
 //!
 //! ## Read files and test multiple configurations
 //!
-//! Follow the [`TestFiles`] example to read tests from disk and let them import
-//! functions from your shader library. Use [`config::Project`] to read source
-//! locations and test settings from `wesl.toml` and `niffer.toml`, so your Rust
-//! code can use the same settings as the command-line tool.
+//! Use [`TestFiles`] to load tests from disk and make your shader library
+//! available for imports; its example shows the setup. To share source locations
+//! and test settings with the command-line tool, load `wesl.toml` and
+//! `niffer.toml` through [`config::Project`].
 //!
-//! Use [`Suite::compile`] to prepare tests for several modes (combinations of
-//! feature flags) and workgroup sizes, then [`CompiledSuite::run`] to execute
-//! them on a GPU. Every input module must contain a test in at least one mode.
-//! When calling
-//! [`compile()`] directly, each module must contain a test unless
-//! [`CompileOptions::allow_modules_without_tests`] is enabled.
+//! A [`Mode`] selects a shader variant using WESL feature flags. A
+//! [`Configuration`] selects how a test runs, including its lane count and
+//! override values. Use [`Suite::compile`] for a set of modes and required or
+//! optional workgroup sizes. Use [`compile()`] with [`CompileOptions`] when
+//! you need to supply individual configurations, such as fixed override values.
+//!
+//! Both return a [`CompiledSuite`] with one plan per mode. Call
+//! [`CompiledSuite::run`] to run the tests on a GPU. Each input module must have
+//! a test enabled in at least one mode; it may have no tests in other modes.
 //!
 //! # Reading results
 //!
@@ -315,16 +324,15 @@
 //! that nothing failed or errored. Skipped tests do not count against success.
 //!
 //! Errors that prevent tests from running are returned separately from reports.
-//! [`compile()`] returns a [`CompileError`] for invalid inputs or settings, or a
-//! list of failing test modules, each with the first problem found while compiling
-//! it or its imports. The displayed text groups identical problems and names all
-//! affected test modules; the list still contains a separate entry for each module.
-//! By default, it also rejects configured references with no matching `override`
-//! declaration in any test module or its imports, helping catch a misspelled
-//! module path or constant name in an [`OverrideRef`].
-//! [`Suite::compile`] returns a [`SuiteError`]; compilation failures include
-//! every failing mode (a combination of feature flags). Identical messages,
-//! including their affected module names, are also grouped across modes.
+//! [`compile()`] and [`Suite::compile`] return a [`CompileError`] if compilation
+//! fails; neither returns a partial suite. The error identifies invalid settings,
+//! shader or test declaration problems, modules with no tests enabled in any
+//! mode, or configured overrides with no matching declaration in any mode.
+//! For module failures, display the error to see grouped messages with the
+//! affected modules and modes, or inspect [`CompileError::Modules`] for the
+//! first problem in each failing module and mode. Unmatched override references
+//! are included when they can be checked: a misspelled module path or constant
+//! name may explain why a shader constant has no value.
 //! [`Runner::new`] returns a [`DeviceError`] if it cannot open a GPU.
 //!
 //! Each [`Failure`] tells you which GPU lane returned a mismatched value,
@@ -359,12 +367,12 @@ pub use discover::{ScanError, TestFiles};
 pub use export::{ExportError, write_wgsl};
 pub use filter::Filter;
 pub use gpu::{DeviceError, LimitError, Runner};
-pub use input::{CompileOptions, Configuration, OverrideRef, OverrideRefError, TestInput};
+pub use input::{CompileOptions, Configuration, Mode, OverrideRef, OverrideRefError, TestInput};
 pub use plan::{PlannedTest, TestId, TestPlan};
 pub use report::{
     Component, Failure, ScalarValue, SkipReason, Status, TestOutcome, TestReport, Value, ValueShape,
 };
-pub use suite::{CompiledSuite, Mode, Suite, SuiteError};
+pub use suite::{CompiledSuite, Suite};
 pub use suite::{ModeReport, SuiteReport};
 pub use text::write_report;
 pub use text::write_test_report;
