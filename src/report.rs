@@ -94,54 +94,144 @@ pub struct Failure {
     pub expected: ScalarValue,
 }
 
-/// Results from all lanes of one test at one configuration.
+/// Why a test was skipped without counting as a failure or error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The test was excluded by the selection passed to the runner.
+    Filtered,
+    /// The test's configuration is optional and exceeds a GPU resource limit.
+    DeviceLimit {
+        /// Explanation of the limit that was exceeded.
+        diagnostic: String,
+    },
+    /// A required GPU feature is not enabled on the device. The string names
+    /// the feature, such as `SUBGROUP`.
+    MissingFeature(String),
+}
+
+impl fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Filtered => f.write_str("filtered out"),
+            Self::DeviceLimit { diagnostic } => f.write_str(diagnostic),
+            Self::MissingFeature(feature) => {
+                write!(f, "device does not support {feature}")
+            }
+        }
+    }
+}
+
+/// Whether a test passed, failed, errored, or was skipped at one configuration.
+/// A lane is one GPU invocation of the test function.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    /// Every component on every lane matched the expectation.
+    Passed {
+        /// Returned values indexed by lane.
+        actual: Vec<Value>,
+    },
+    /// The test ran and at least one component differed from the expectation.
+    Failed {
+        /// Returned values indexed by lane, including successful lanes.
+        actual: Vec<Value>,
+        /// Every mismatched component, ordered by lane and then component.
+        failures: Vec<Failure>,
+    },
+    /// The test could not be completed or its results could not be read.
+    Errored {
+        /// Explanation of the setup, execution, or result-reading error.
+        diagnostic: String,
+    },
+    /// The test was not run, and this is not an error.
+    Skipped(SkipReason),
+}
+
+/// The result of one test function with one execution configuration.
 #[derive(Clone, Debug)]
 pub struct TestOutcome {
     /// Source function and execution configuration.
     pub id: TestId,
     /// Expected return value, shared by all lanes.
     pub expected: Value,
-    /// Returned values indexed by lane, including successful lanes.
-    pub actual: Vec<Value>,
-    /// Every mismatched component, ordered by lane and then component.
-    pub failures: Vec<Failure>,
+    /// Whether the test passed, failed, errored, or was skipped.
+    pub status: Status,
 }
 impl TestOutcome {
-    /// Whether every component on every lane matched the expectation.
+    /// Whether the test ran and every component on every lane matched.
     pub fn passed(&self) -> bool {
-        self.failures.is_empty()
+        matches!(self.status, Status::Passed { .. })
+    }
+    /// Returned values indexed by lane for a passed or failed test.
+    /// Returns `None` for an errored or skipped test.
+    pub fn actual(&self) -> Option<&[Value]> {
+        match &self.status {
+            Status::Passed { actual } | Status::Failed { actual, .. } => Some(actual),
+            Status::Errored { .. } | Status::Skipped(_) => None,
+        }
+    }
+    /// Mismatched components, ordered by lane and then component. Empty
+    /// unless the status is [`Status::Failed`].
+    pub fn failures(&self) -> &[Failure] {
+        match &self.status {
+            Status::Failed { failures, .. } => failures,
+            _ => &[],
+        }
     }
 }
 
-/// Completed test results, including assertion failures.
+/// One outcome for every test in a plan, in plan order.
 ///
-/// Counts refer to test/configuration pairs, not lanes or components. A report
-/// from [`super::RunError::completed`] may contain only part of a plan.
+/// A function tested with several configurations has a separate outcome for
+/// each. Counts refer to these outcomes, not individual lanes or components.
 /// See [`super::Runner::run`] for an example of handling failures.
 #[derive(Clone, Debug, Default)]
 pub struct TestReport {
-    /// Completed outcomes in execution order.
+    /// Outcomes in plan order.
     pub outcomes: Vec<TestOutcome>,
 }
 impl TestReport {
-    /// Number of test/configuration pairs with no mismatches.
+    /// Number of test/configuration pairs that ran with no mismatches.
     pub fn passed(&self) -> usize {
-        self.outcomes.iter().filter(|r| r.passed()).count()
+        self.count(|status| matches!(status, Status::Passed { .. }))
     }
     /// Number of test/configuration pairs with at least one mismatch.
     pub fn failed(&self) -> usize {
-        self.outcomes.len() - self.passed()
+        self.count(|status| matches!(status, Status::Failed { .. }))
     }
-    /// Whether there are no assertion failures. True for an empty report;
-    /// this does not imply that every requested test ran.
+    /// Number of test/configuration pairs with setup, execution, or result-reading errors.
+    pub fn errored(&self) -> usize {
+        self.count(|status| matches!(status, Status::Errored { .. }))
+    }
+    /// Number of test/configuration pairs that were skipped for any reason.
+    pub fn skipped(&self) -> usize {
+        self.count(|status| matches!(status, Status::Skipped(_)))
+    }
+    /// Whether no test failed or errored. Skipped tests do not count against
+    /// success, so this is true for an empty or fully skipped report.
     pub fn is_success(&self) -> bool {
-        self.failed() == 0
+        self.failed() == 0 && self.errored() == 0
+    }
+
+    fn count(&self, matches: impl Fn(&Status) -> bool) -> usize {
+        self.outcomes
+            .iter()
+            .filter(|outcome| matches(&outcome.status))
+            .count()
+    }
+}
+
+/// Pairs `status` with the identity and expectation of `test`.
+pub(super) fn outcome(test: &PlannedTest, status: Status) -> TestOutcome {
+    TestOutcome {
+        id: test.id.clone(),
+        expected: test.expected.clone(),
+        status,
     }
 }
 
 /// Compares GPU result words with the test expectation, preserving every mismatch.
 /// Panics if the readback length does not match the planned result size.
-pub(super) fn evaluate(test: &PlannedTest, slots: &[u32]) -> TestOutcome {
+pub(super) fn evaluate(test: &PlannedTest, slots: &[u32]) -> Status {
     assert_eq!(
         slots.len(),
         test.slots(),
@@ -185,11 +275,10 @@ pub(super) fn evaluate(test: &PlannedTest, slots: &[u32]) -> TestOutcome {
             components,
         });
     }
-    TestOutcome {
-        id: test.id.clone(),
-        expected: test.expected.clone(),
-        actual,
-        failures,
+    if failures.is_empty() {
+        Status::Passed { actual }
+    } else {
+        Status::Failed { actual, failures }
     }
 }
 
@@ -214,16 +303,19 @@ mod tests {
             &CompileOptions::default(),
         )
         .unwrap();
-        let report = evaluate(
+        let status = evaluate(
             &plan.tests()[0],
             &[(-0.0f32).to_bits(), 1.5f32.to_bits(), f32::NAN.to_bits()],
         );
-        assert_eq!(report.failures.len(), 2);
-        assert_eq!(report.failures[0].component, Component::Vector(1));
-        assert_eq!(report.failures[0].actual, ScalarValue::F32(1.5));
-        assert!(matches!(report.failures[1].actual, ScalarValue::F32(v) if v.is_nan()));
+        let Status::Failed { actual, failures } = status else {
+            panic!("expected a failure, got {status:?}");
+        };
+        assert_eq!(failures.len(), 2);
+        assert_eq!(failures[0].component, Component::Vector(1));
+        assert_eq!(failures[0].actual, ScalarValue::F32(1.5));
+        assert!(matches!(failures[1].actual, ScalarValue::F32(v) if v.is_nan()));
         assert!(
-            matches!(report.actual[0].components[0], ScalarValue::F32(v) if v.to_bits() == (-0.0f32).to_bits())
+            matches!(actual[0].components[0], ScalarValue::F32(v) if v.to_bits() == (-0.0f32).to_bits())
         );
     }
 }

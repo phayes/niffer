@@ -1,6 +1,6 @@
 use super::{
-    CompileError, CompileOptions, PlannedTest, ScalarValue, Step, TestBuffer, TestId, TestInput,
-    TestPlan, Value, ValueShape, expectation,
+    CompileError, CompileOptions, ModuleError, PlannedTest, ScalarValue, Step, TestBuffer, TestId,
+    TestInput, TestPlan, Value, ValueShape, expectation,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
@@ -26,14 +26,15 @@ use wesl::syntax::{Attribute, Expression as WExpression, ExpressionNode, GlobalD
 ///
 /// # Errors
 ///
-/// Returns [`CompileError`] if these requirements are not met. Successful
-/// compilation does not guarantee that a GPU can run the plan; use
+/// Returns [`CompileError::Invalid`] for invalid inputs or settings, and
+/// [`CompileError::Modules`] for shader or test declaration errors. Module
+/// errors follow input order and include the first problem found in each
+/// failing module. No plan is returned if any module fails.
+///
+/// Successful compilation does not guarantee that a GPU can run the plan; use
 /// [`super::Runner::check_limits`] to check device limits before execution.
 pub fn compile(input: &TestInput<'_>, options: &CompileOptions) -> Result<TestPlan, CompileError> {
-    validate_options(input, options).map_err(|e| CompileError {
-        module: None,
-        diagnostic: format!("{e:#}"),
-    })?;
+    validate_options(input, options).map_err(|e| CompileError::Invalid(format!("{e:#}")))?;
     let mut compiler_options = wesl::CompileOptions {
         keep_main: true,
         ..Default::default()
@@ -42,49 +43,47 @@ pub fn compile(input: &TestInput<'_>, options: &CompileOptions) -> Result<TestPl
         compiler_options.features.set(name, enabled);
     }
     let compiler = wesl::Compiler::new_with_resolver(compiler_options, input.resolver);
-    let error = |name: String, e: anyhow::Error| CompileError {
-        module: Some(name),
-        diagnostic: format!("{e:#}"),
-    };
 
-    // Combine each module with its imports, stopping at the first error.
-    // Use one thread because source resolvers need not support concurrent calls.
-    let mut linked = Vec::new();
-    let mut link_error = None;
-    for path in &input.modules {
-        let name = path.to_string();
-        match link(&compiler, path) {
-            Ok((syntax, roots)) => linked.push((name, syntax, roots)),
-            Err(e) => {
-                link_error = Some(error(name, e));
-                break;
-            }
-        }
-    }
+    // Combine each module with its imports. Use one thread because source
+    // resolvers need not support concurrent calls.
+    let linked: Vec<_> = input
+        .modules
+        .iter()
+        .map(|path| (path.to_string(), link(&compiler, path)))
+        .collect();
 
-    // Check the linked shaders and apply each test configuration in parallel.
-    // Report the first error in input order so the result is consistent
-    // regardless of which task finishes first.
+    // Validate each module with its imports and compile its test configurations.
+    // Modules can be processed in parallel now that sources have been resolved.
     let compiled: Vec<_> = linked
         .into_par_iter()
-        .map(|(name, syntax, roots)| {
-            let result = compile_module(syntax, &name, &roots, options);
-            result
-                .map(|tests| (name.clone(), tests))
-                .map_err(|e| error(name, e))
+        .map(|(name, linked)| {
+            let result =
+                linked.and_then(|(syntax, roots)| compile_module(syntax, &name, &roots, options));
+            (name, result)
         })
         .collect();
+
+    // Preserve input order for both tests and errors. Any module failure
+    // prevents returning a plan, but does not hide failures in other modules.
     let mut tests = Vec::new();
     let mut modules_without_tests = Vec::new();
-    for result in compiled {
-        let (name, module_tests) = result?;
-        if module_tests.is_empty() {
-            modules_without_tests.push(name);
+    let mut errors = Vec::new();
+    for (module, result) in compiled {
+        match result {
+            Ok(module_tests) => {
+                if module_tests.is_empty() {
+                    modules_without_tests.push(module);
+                }
+                tests.extend(module_tests);
+            }
+            Err(error) => errors.push(ModuleError {
+                module,
+                diagnostic: format!("{error:#}"),
+            }),
         }
-        tests.extend(module_tests);
     }
-    if let Some(e) = link_error {
-        return Err(e);
+    if !errors.is_empty() {
+        return Err(CompileError::Modules(errors));
     }
     Ok(TestPlan {
         tests,
@@ -727,6 +726,7 @@ fn compile_module(
                 },
                 source_range: roots[&case.name].clone(),
                 workgroup_size: config.workgroup_size,
+                required: config.required,
                 workgroup_storage_bytes,
                 enable_subgroups: options.enable_subgroups,
                 expected: case.expected.clone(),

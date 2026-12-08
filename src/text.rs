@@ -1,4 +1,4 @@
-use crate::{Component, ModeOutcome, SuiteReport, TestReport, ValueShape};
+use crate::{Component, SkipReason, Status, SuiteReport, TestReport, ValueShape};
 use std::{collections::BTreeSet, io};
 
 /// Maximum lane indices and mismatch details shown per failing test.
@@ -6,10 +6,9 @@ const SHOWN: usize = 8;
 
 /// Formats suite results using the same text output as `niffer test`.
 ///
-/// Includes GPU information when available, skips, filter counts, failures,
-/// and totals for each mode. Failure details are limited to eight mismatches
-/// per test. Set `verbose` to also list passing tests. Write errors from `out`
-/// are returned to the caller.
+/// Includes GPU information when available, then each mode's results as
+/// [`write_test_report`] formats them, followed by the workgroup sizes that
+/// ran. Write errors from `out` are returned to the caller.
 ///
 /// ```
 /// use niffer::{SuiteReport, write_report};
@@ -26,64 +25,55 @@ pub fn write_report(
     if let Some(info) = &report.adapter {
         writeln!(out, "GPU: {} ({:?})", info.name, info.backend)?;
     }
-    for size in &report.skipped_sizes {
-        writeln!(
-            out,
-            "SKIP workgroup_size={size}: exceeds device invocation or X-dimension limit"
-        )?;
-    }
     for mode in &report.modes {
-        let (report, filtered_out, omitted, executed_sizes) = match &mode.outcome {
-            ModeOutcome::Ran {
-                report,
-                filtered_out,
-                omitted,
-                executed_sizes,
-            } => (report, filtered_out, omitted, executed_sizes),
-            ModeOutcome::Skipped { reason } => {
-                writeln!(out, "SKIP mode {}: {reason}", mode.mode)?;
-                continue;
-            }
-        };
         writeln!(out, "Mode: {}", mode.mode)?;
-        if *filtered_out > 0 {
-            writeln!(out, "{filtered_out} test/configuration(s) filtered out.")?;
-        }
-        for test in omitted {
-            writeln!(
-                out,
-                "SKIP {}::{} [{}]: {}",
-                test.id.module, test.id.function, test.id.configuration, test.diagnostic
-            )?;
-        }
-        if !omitted.is_empty() {
-            writeln!(
-                out,
-                "{} optional test/configuration(s) omitted due to device resource limits.",
-                omitted.len()
-            )?;
-        }
-        write_test_report(out, report, verbose)?;
-        writeln!(out, "Executed workgroup sizes: {executed_sizes:?}")?;
+        write_test_report(out, &mode.report, verbose)?;
+        writeln!(out, "Executed workgroup sizes: {:?}", mode.executed_sizes)?;
     }
     Ok(())
 }
 
-/// Formats one plan's results, grouped by module and configuration, followed
-/// by pass and fail counts. Shows up to eight mismatches per failing test.
-/// Set `verbose` to also list passing tests.
+/// Formats one plan's results, followed by counts for each status.
 ///
-/// Use this to print [`crate::RunError::completed`] after an interrupted run;
-/// those results are not in the suite report passed to [`write_report`].
+/// - Skipped tests are summarized first, as one line per reason with a count.
+/// - Failures and errors are then listed, grouped by module and
+///   configuration. Each failing test shows up to eight mismatches.
+/// - Set `verbose` to also list passing tests and each test skipped for a
+///   reason other than being excluded by the runner's selection.
+///
 /// Returns any write error from `out`.
 pub fn write_test_report(
     out: &mut impl io::Write,
     report: &TestReport,
     verbose: bool,
 ) -> io::Result<()> {
+    // Summarize skips by reason, in the order each reason first appears.
+    let mut skips: Vec<(&SkipReason, usize)> = Vec::new();
+    for result in &report.outcomes {
+        if let Status::Skipped(reason) = &result.status {
+            match skips.iter_mut().find(|(seen, _)| *seen == reason) {
+                Some((_, count)) => *count += 1,
+                None => skips.push((reason, 1)),
+            }
+        }
+    }
+    for (reason, count) in skips {
+        match reason {
+            SkipReason::Filtered => {
+                writeln!(out, "{count} test/configuration(s) filtered out.")?;
+            }
+            _ => writeln!(out, "SKIP {count} test/configuration(s): {reason}")?,
+        }
+    }
+
     let mut previous = None;
     for result in &report.outcomes {
-        if result.passed() && !verbose {
+        let listed = match &result.status {
+            Status::Failed { .. } | Status::Errored { .. } => true,
+            Status::Skipped(SkipReason::Filtered) => false,
+            Status::Passed { .. } | Status::Skipped(_) => verbose,
+        };
+        if !listed {
             continue;
         }
 
@@ -93,15 +83,25 @@ pub fn write_test_report(
             writeln!(out, "{} [{}]", result.id.module, result.id.configuration)?;
             previous = Some(group);
         }
-        if result.passed() {
-            writeln!(out, "  PASS {}", result.id.function)?;
-            continue;
-        }
+        let (actual, failures) = match &result.status {
+            Status::Passed { .. } => {
+                writeln!(out, "  PASS {}", result.id.function)?;
+                continue;
+            }
+            Status::Skipped(reason) => {
+                writeln!(out, "  SKIP {} ({reason})", result.id.function)?;
+                continue;
+            }
+            Status::Errored { diagnostic } => {
+                writeln!(out, "  ERROR {}: {diagnostic}", result.id.function)?;
+                continue;
+            }
+            Status::Failed { actual, failures } => (actual, failures),
+        };
 
         // Collect failed component indices. Flatten matrix coordinates column
         // by column, then summarize the affected lanes.
-        let indices: BTreeSet<_> = result
-            .failures
+        let indices: BTreeSet<_> = failures
             .iter()
             .map(|f| match f.component {
                 Component::Scalar => 0,
@@ -117,8 +117,8 @@ pub fn write_test_report(
             Vec::from_iter(indices),
             result.expected.components.len()
         );
-        if result.actual.len() > 1 {
-            let lanes: BTreeSet<_> = result.failures.iter().map(|f| f.lane).collect();
+        if actual.len() > 1 {
+            let lanes: BTreeSet<_> = failures.iter().map(|f| f.lane).collect();
             let shown = lanes
                 .iter()
                 .take(SHOWN)
@@ -129,39 +129,37 @@ pub fn write_test_report(
             summary.push_str(&format!(
                 " in {} of {} lanes: [{shown}{more}]",
                 lanes.len(),
-                result.actual.len()
+                actual.len()
             ));
         }
 
         // Limit detailed mismatches to keep large workgroup failures readable.
         writeln!(out, "  FAIL {} ({summary})", result.id.function)?;
-        for failure in result.failures.iter().take(SHOWN) {
+        for failure in failures.iter().take(SHOWN) {
             writeln!(
                 out,
                 "    lane {} {:?}: expected {}, received {}",
                 failure.lane, failure.component, failure.expected, failure.actual
             )?;
         }
-        if result.failures.len() > SHOWN {
-            writeln!(
-                out,
-                "    … {} more mismatches",
-                result.failures.len() - SHOWN
-            )?;
+        if failures.len() > SHOWN {
+            writeln!(out, "    … {} more mismatches", failures.len() - SHOWN)?;
         }
     }
     writeln!(
         out,
-        "{} passed, {} failed.",
+        "{} passed, {} failed, {} errored, {} skipped.",
         report.passed(),
-        report.failed()
+        report.failed(),
+        report.errored(),
+        report.skipped()
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Failure, ModeReport, OmittedTest, ScalarValue, TestId, TestOutcome, Value};
+    use crate::{Failure, ModeReport, ScalarValue, TestId, TestOutcome, Value};
 
     fn id(function: &str, configuration: &str) -> TestId {
         TestId {
@@ -177,80 +175,158 @@ mod tests {
             shape: ValueShape::Scalar,
             components: vec![ScalarValue::Bool(ok)],
         };
+        let actual = (0..lanes)
+            .map(|lane| value(!failing.contains(&lane)))
+            .collect();
+        let failures: Vec<_> = failing
+            .iter()
+            .map(|&lane| Failure {
+                lane,
+                component: Component::Scalar,
+                actual: ScalarValue::Bool(false),
+                expected: ScalarValue::Bool(true),
+            })
+            .collect();
         TestOutcome {
             id: id(function, &format!("workgroup_size={lanes}")),
             expected: value(true),
-            actual: (0..lanes)
-                .map(|lane| value(!failing.contains(&lane)))
-                .collect(),
-            failures: failing
-                .iter()
-                .map(|&lane| Failure {
-                    lane,
-                    component: Component::Scalar,
-                    actual: ScalarValue::Bool(false),
-                    expected: ScalarValue::Bool(true),
-                })
-                .collect(),
+            status: if failures.is_empty() {
+                Status::Passed { actual }
+            } else {
+                Status::Failed { actual, failures }
+            },
         }
     }
 
-    #[test]
-    fn report_lists_skips_failures_and_totals() {
-        let report = SuiteReport {
+    // Build an errored or skipped outcome for a test configured with `lanes` lanes.
+    fn unrun(function: &str, lanes: u32, status: Status) -> TestOutcome {
+        TestOutcome {
+            status,
+            ..outcome(function, lanes, &[])
+        }
+    }
+
+    fn sample() -> SuiteReport {
+        let limit = || {
+            Status::Skipped(SkipReason::DeviceLimit {
+                diagnostic: "workgroup size 512 exceeds device limits".into(),
+            })
+        };
+        let subgroup = || Status::Skipped(SkipReason::MissingFeature("SUBGROUP".into()));
+        let filtered = || Status::Skipped(SkipReason::Filtered);
+        SuiteReport {
             adapter: None,
-            skipped_sizes: vec![1024],
             modes: vec![
                 ModeReport {
                     mode: "plain".into(),
-                    outcome: ModeOutcome::Ran {
-                        report: TestReport {
-                            outcomes: vec![
-                                outcome("test_ok", 3, &[]),
-                                outcome("test_bad", 10, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
-                            ],
-                        },
-                        filtered_out: 2,
-                        omitted: vec![OmittedTest {
-                            id: id("test_big", "workgroup_size=512"),
-                            diagnostic: "too much workgroup storage".into(),
-                        }],
-                        executed_sizes: [3, 10].into(),
+                    report: TestReport {
+                        outcomes: vec![
+                            unrun("test_other", 3, filtered()),
+                            outcome("test_ok", 3, &[]),
+                            unrun("test_another", 10, filtered()),
+                            outcome("test_bad", 10, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+                            unrun(
+                                "test_broken",
+                                10,
+                                Status::Errored {
+                                    diagnostic: "GPU rejected the test harness".into(),
+                                },
+                            ),
+                            unrun("test_ok", 512, limit()),
+                            unrun("test_bad", 512, limit()),
+                        ],
                     },
+                    executed_sizes: [3, 10].into(),
                 },
                 ModeReport {
                     mode: "subgroups".into(),
-                    outcome: ModeOutcome::Skipped {
-                        reason: "adapter does not support SUBGROUP".into(),
+                    report: TestReport {
+                        outcomes: vec![unrun("test_ok", 3, subgroup())],
                     },
+                    executed_sizes: BTreeSet::new(),
                 },
             ],
-        };
+        }
+    }
+
+    const FAILURE: &str = "  FAIL test_bad (failed assertions [0] of 1 in 10 of 10 lanes: [0, 1, 2, 3, 4, 5, 6, 7, …])\n    \
+         lane 0 Scalar: expected true, received false\n    \
+         lane 1 Scalar: expected true, received false\n    \
+         lane 2 Scalar: expected true, received false\n    \
+         lane 3 Scalar: expected true, received false\n    \
+         lane 4 Scalar: expected true, received false\n    \
+         lane 5 Scalar: expected true, received false\n    \
+         lane 6 Scalar: expected true, received false\n    \
+         lane 7 Scalar: expected true, received false\n    \
+         … 2 more mismatches\n";
+
+    #[test]
+    fn report_lists_skips_failures_errors_and_totals() {
+        let report = sample();
         let mut out = Vec::new();
         write_report(&mut out, &report, false).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "SKIP workgroup_size=1024: exceeds device invocation or X-dimension limit\n\
-             Mode: plain\n\
-             2 test/configuration(s) filtered out.\n\
-             SKIP package::lanes::test_big [workgroup_size=512]: too much workgroup storage\n\
-             1 optional test/configuration(s) omitted due to device resource limits.\n\
-             package::lanes [workgroup_size=10]\n  \
-             FAIL test_bad (failed assertions [0] of 1 in 10 of 10 lanes: [0, 1, 2, 3, 4, 5, 6, 7, …])\n    \
-             lane 0 Scalar: expected true, received false\n    \
-             lane 1 Scalar: expected true, received false\n    \
-             lane 2 Scalar: expected true, received false\n    \
-             lane 3 Scalar: expected true, received false\n    \
-             lane 4 Scalar: expected true, received false\n    \
-             lane 5 Scalar: expected true, received false\n    \
-             lane 6 Scalar: expected true, received false\n    \
-             lane 7 Scalar: expected true, received false\n    \
-             … 2 more mismatches\n\
-             1 passed, 1 failed.\n\
-             Executed workgroup sizes: {3, 10}\n\
-             SKIP mode subgroups: adapter does not support SUBGROUP\n"
+            format!(
+                "Mode: plain\n\
+                 2 test/configuration(s) filtered out.\n\
+                 SKIP 2 test/configuration(s): workgroup size 512 exceeds device limits\n\
+                 package::lanes [workgroup_size=10]\n\
+                 {FAILURE}  \
+                 ERROR test_broken: GPU rejected the test harness\n\
+                 1 passed, 1 failed, 1 errored, 4 skipped.\n\
+                 Executed workgroup sizes: {{3, 10}}\n\
+                 Mode: subgroups\n\
+                 SKIP 1 test/configuration(s): device does not support SUBGROUP\n\
+                 0 passed, 0 failed, 0 errored, 1 skipped.\n\
+                 Executed workgroup sizes: {{}}\n"
+            )
         );
-        assert_eq!((report.passed(), report.failed()), (1, 1));
+        assert_eq!(
+            (
+                report.passed(),
+                report.failed(),
+                report.errored(),
+                report.skipped()
+            ),
+            (1, 1, 1, 5)
+        );
         assert!(!report.is_success());
+    }
+
+    #[test]
+    fn verbose_report_also_lists_passes_and_unfiltered_skips() {
+        let mut out = Vec::new();
+        write_test_report(&mut out, &sample().modes[0].report, true).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!(
+                "2 test/configuration(s) filtered out.\n\
+                 SKIP 2 test/configuration(s): workgroup size 512 exceeds device limits\n\
+                 package::lanes [workgroup_size=3]\n  \
+                 PASS test_ok\n\
+                 package::lanes [workgroup_size=10]\n\
+                 {FAILURE}  \
+                 ERROR test_broken: GPU rejected the test harness\n\
+                 package::lanes [workgroup_size=512]\n  \
+                 SKIP test_ok (workgroup size 512 exceeds device limits)\n  \
+                 SKIP test_bad (workgroup size 512 exceeds device limits)\n\
+                 1 passed, 1 failed, 1 errored, 4 skipped.\n"
+            )
+        );
+    }
+
+    #[test]
+    fn errors_fail_a_report_but_skips_do_not() {
+        let report = |status| TestReport {
+            outcomes: vec![outcome("test_ok", 3, &[]), unrun("test_x", 3, status)],
+        };
+        assert!(report(Status::Skipped(SkipReason::Filtered)).is_success());
+        assert!(
+            !report(Status::Errored {
+                diagnostic: "lost".into()
+            })
+            .is_success()
+        );
     }
 }

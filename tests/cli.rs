@@ -55,10 +55,11 @@ fn check_compiles_every_mode_from_a_nested_directory() {
     let project = fixture();
     let output = niffer(&project.path().join("shaders/math"), &["check"]);
     assert!(output.status.success(), "{}", stderr(&output));
-    // plain: 3 lane sizes + 2 single tests; wide adds test_wide_only.
+    // The plain mode has one workgroup test at four sizes (three required,
+    // one optional) and two no-argument tests. Wide adds test_wide_only.
     assert_eq!(
         stdout(&output),
-        "Compiled 11 test/configuration(s) in 2 mode(s).\n"
+        "Compiled 13 test/configuration(s) in 2 mode(s).\n"
     );
 
     let output = niffer(
@@ -66,9 +67,10 @@ fn check_compiles_every_mode_from_a_nested_directory() {
         &["check", "--mode", "plain", "--sizes", "4"],
     );
     assert!(output.status.success(), "{}", stderr(&output));
+    // --sizes replaces the required sizes; the optional size is still compiled.
     assert_eq!(
         stdout(&output),
-        "Compiled 3 test/configuration(s) in 1 mode(s).\n"
+        "Compiled 4 test/configuration(s) in 1 mode(s).\n"
     );
 }
 
@@ -122,14 +124,16 @@ fn export_writes_each_mode_module_and_configuration() {
     let output = niffer(project.path(), &["export-wgsl", out.to_str().unwrap()]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
-        stdout(&output).starts_with("Wrote 8 WGSL file(s)"),
+        stdout(&output).starts_with("Wrote 10 WGSL file(s)"),
         "{}",
         stdout(&output)
     );
 
     let read = |path: &str| fs::read_to_string(out.join(path)).unwrap();
     assert!(read("plain/package/lanes.workgroup_size=3.wgsl").contains("@compute"));
-    // The `wide` flag reaches the compiler only in the wide mode.
+    // Optional sizes are exported alongside required ones.
+    assert!(read("plain/package/lanes.workgroup_size=64.wgsl").contains("@compute"));
+    // Only the wide mode enables the `wide` flag and includes test_wide_only.
     assert!(!read("plain/package/math/div.invocation.wgsl").contains("test_wide_only"));
     assert!(read("wide/package/math/div.invocation.wgsl").contains("test_wide_only"));
     let files: Vec<PathBuf> = walkdir::WalkDir::new(&out)
@@ -138,7 +142,7 @@ fn export_writes_each_mode_module_and_configuration() {
         .filter(|e| e.file_type().is_file())
         .map(|e| e.into_path())
         .collect();
-    assert_eq!(files.len(), 8);
+    assert_eq!(files.len(), 10);
 }
 
 // The tests below need a GPU adapter.
@@ -156,8 +160,11 @@ fn test_reports_failures_and_exits_nonzero() {
     assert!(!output.status.success());
     let text = stdout(&output);
     assert!(text.contains("Mode: plain\npackage::math::div [invocation]\n  FAIL test_rounds_up (failed assertions [0] of 1)\n    lane 0 Scalar: expected 5u, received 4u\n"), "{text}");
-    assert!(text.contains("5 passed, 1 failed."), "{text}");
-    assert!(text.contains("2 test(s) failed."), "{text}");
+    assert!(
+        text.contains("5 passed, 1 failed, 0 errored, 0 skipped."),
+        "{text}"
+    );
+    assert!(text.contains("2 test(s) failed, 0 errored."), "{text}");
     // Passing tests are listed only with --verbose.
     assert!(!text.contains("PASS"), "{text}");
 }
@@ -174,9 +181,12 @@ fn test_filters_by_name_without_the_package_root() {
     assert!(text.contains("  PASS test_wide_only\n"), "{text}");
     assert!(!text.contains("test_rounds_up"), "{text}");
     assert!(!text.contains("test_lane_sum"), "{text}");
-    assert!(text.contains("1 passed, 0 failed."), "{text}");
     assert!(
-        text.contains("test/configuration(s) filtered out."),
+        text.contains("1 passed, 0 failed, 0 errored, 6 skipped."),
+        "{text}"
+    );
+    assert!(
+        text.contains("6 test/configuration(s) filtered out."),
         "{text}"
     );
 }
@@ -222,7 +232,7 @@ fn check_and_export_include_array_tests_and_setup_entry_points() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(
         stdout(&output),
-        "Compiled 17 test/configuration(s) in 2 mode(s).\n"
+        "Compiled 21 test/configuration(s) in 2 mode(s).\n"
     );
 
     let out = project.path().join("wgsl");
@@ -241,7 +251,10 @@ fn storage_setup_runs_at_each_size_and_array_failures_are_reported() {
     let output = niffer(project.path(), &["test", "--mode", "plain", "storage"]);
     assert!(output.status.success(), "{}", stderr(&output));
     let text = stdout(&output);
-    assert!(text.contains("4 passed, 0 failed."), "{text}");
+    assert!(
+        text.contains("4 passed, 0 failed, 0 errored, 6 skipped."),
+        "{text}"
+    );
     assert!(
         text.contains("Executed workgroup sizes: {1, 3, 8, 64}"),
         "{text}"
@@ -261,7 +274,7 @@ fn storage_setup_runs_at_each_size_and_array_failures_are_reported() {
         text.contains("lane 0 Array(4): expected 11u, received 10u"),
         "{text}"
     );
-    assert!(text.contains("4 test(s) failed."), "{text}");
+    assert!(text.contains("4 test(s) failed, 0 errored."), "{text}");
 }
 
 #[test]
@@ -269,20 +282,26 @@ fn example_project_compiles_and_passes() {
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
     let config = examples.to_str().unwrap();
 
-    // Check that the examples compile in both modes at every required size,
-    // without needing a GPU.
+    // Check that the examples compile in both modes at every required and
+    // optional size, without needing a GPU.
     let output = niffer(&examples, &["check", "--config", config]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(
         stdout(&output),
-        "Compiled 55 test/configuration(s) in 2 mode(s).\n"
+        "Compiled 75 test/configuration(s) in 2 mode(s).\n"
     );
 
-    // Run the examples on the GPU in both modes, including optional sizes.
+    // Attempt both modes on the GPU, including optional sizes when supported.
     // The precise mode has one additional test selected by @if.
     let output = niffer(&examples, &["test", "--config", config]);
     assert!(output.status.success(), "{}", stdout(&output));
     let text = stdout(&output);
-    assert!(text.contains("38 passed, 0 failed."), "{text}");
-    assert!(text.contains("37 passed, 0 failed."), "{text}");
+    assert!(
+        text.contains("38 passed, 0 failed, 0 errored, 0 skipped."),
+        "{text}"
+    );
+    assert!(
+        text.contains("37 passed, 0 failed, 0 errored, 0 skipped."),
+        "{text}"
+    );
 }

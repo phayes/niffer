@@ -4,12 +4,12 @@
 //! options. See [`niffer::config`] for project settings in `niffer.toml` and
 //! `wesl.toml`.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 use niffer::{
-    Filter, Runner, SuiteError, TestFiles, TestInput,
+    Filter, Runner, TestFiles, TestInput,
     config::{CONFIG_FILE, Project, WESL_FILE},
-    write_report, write_test_report,
+    write_report,
 };
 use std::{
     io::{self, Write},
@@ -32,10 +32,10 @@ struct Cli {
 /// Commands for compiling, running, and exporting shader tests.
 #[derive(Subcommand)]
 enum Command {
-    /// Compile tests at required sizes without a GPU.
+    /// Compile tests at required and optional sizes without a GPU.
     /// Each test file must have tests in at least one selected mode.
     Check(Selection),
-    /// Run tests on a GPU and print failures, skips, and totals.
+    /// Run tests on a GPU and report failures, errors, skipped counts, and totals.
     /// Exits nonzero on test failures, compilation errors, or GPU errors.
     Test {
         /// Run names containing any of these case-sensitive substrings.
@@ -48,7 +48,7 @@ enum Command {
         #[command(flatten)]
         selection: Selection,
     },
-    /// Export compiled WGSL at required sizes without a GPU.
+    /// Export compiled WGSL at required and optional sizes without a GPU.
     ExportWgsl {
         /// Output directory (created if needed). Matching files are overwritten;
         /// use a new or empty directory to avoid stale exports.
@@ -65,7 +65,7 @@ struct Selection {
     #[arg(long = "mode", value_name = "NAME")]
     modes: Vec<String>,
     /// Replace required workgroup sizes with a comma-separated list.
-    /// Other configured optional sizes remain enabled for GPU runs.
+    /// Other configured optional sizes remain enabled.
     #[arg(long, value_delimiter = ',', value_name = "SIZES")]
     sizes: Option<Vec<u32>>,
 }
@@ -88,8 +88,9 @@ enum Action {
     Export(PathBuf),
 }
 
-// Execute the selected command. Return false for test failures and Err
-// for setup, compilation, execution, or output errors.
+// Execute the selected command. Return false for test failures or errors;
+// skipped tests do not affect success. Return Err for setup, compilation,
+// or output errors.
 fn run(cli: Cli) -> Result<bool> {
     let mut project = load(cli.config.as_deref())?;
     let (action, filters, selection) = match cli.command {
@@ -114,22 +115,22 @@ fn run(cli: Cli) -> Result<bool> {
         modules,
     };
 
-    // Check all selected modes before requesting a GPU, even when execution
-    // will be limited by a name filter.
-    let checked = project.suite.check(&input)?;
+    // Report compilation failures from all selected modes before opening a GPU.
+    // Name filters limit execution, so excluded tests must still compile.
+    let compiled = project.suite.compile(&input)?;
     let mut out = io::stdout().lock();
     let verbose = match action {
         Action::Check => {
             writeln!(
                 out,
                 "Compiled {} test/configuration(s) in {} mode(s).",
-                checked.tests(),
-                checked.plans.len()
+                compiled.tests(),
+                compiled.plans.len()
             )?;
             return Ok(true);
         }
         Action::Export(dir) => {
-            let written = niffer::write_wgsl(&dir, &checked.plans)?;
+            let written = niffer::write_wgsl(&dir, &compiled.plans)?;
             writeln!(out, "Wrote {written} WGSL file(s) to {}.", dir.display())?;
             return Ok(true);
         }
@@ -138,28 +139,17 @@ fn run(cli: Cli) -> Result<bool> {
 
     // Request a GPU only for the test command.
     let runner = pollster::block_on(Runner::new())?;
-    match project.suite.run(&input, checked, &runner, &filter) {
-        Ok(report) => {
-            write_report(&mut out, &report, verbose)?;
-            if !report.is_success() {
-                writeln!(out, "{} test(s) failed.", report.failed())?;
-            }
-            Ok(report.is_success())
-        }
-        Err(SuiteError::Run {
-            mode,
-            error,
-            report,
-        }) => {
-            // Print completed modes and partial results from the interrupted mode
-            // before returning the execution error.
-            write_report(&mut out, &report, verbose)?;
-            writeln!(out, "Mode: {mode}")?;
-            write_test_report(&mut out, &error.completed, verbose)?;
-            Err(error).with_context(|| format!("mode {mode}"))
-        }
-        Err(error) => Err(error.into()),
+    let report = compiled.run(&runner, &filter);
+    write_report(&mut out, &report, verbose)?;
+    if !report.is_success() {
+        writeln!(
+            out,
+            "{} test(s) failed, {} errored.",
+            report.failed(),
+            report.errored()
+        )?;
     }
+    Ok(report.is_success())
 }
 
 // Load an explicit project path, or search from the current directory

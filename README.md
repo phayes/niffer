@@ -121,8 +121,8 @@ directory below it. Use `--config PATH` to select a project directory or either
 settings file explicitly.
 
 ```sh
-niffer check                          # compile tests at required sizes
-niffer test                           # run tests and report failures and skips
+niffer check                          # compile tests at every configured size
+niffer test                           # run tests and report failures, errors and skips
 niffer test math::div                  # run names containing math::div
 niffer test rounds_up --verbose        # also print passing tests
 niffer test --mode plain --sizes 1,3,8  # choose a mode and required sizes
@@ -137,10 +137,11 @@ niffer export-wgsl out/                # export shaders without a GPU
 - **`--mode NAME`** selects a configured mode. Repeat it to select several modes.
   Each discovered test file must contain a test in at least one selected mode.
 - **`--sizes 1,3,8`** replaces required workgroup sizes. Other configured optional
-  sizes remain enabled for GPU runs.
+  sizes remain enabled.
 
-`check` and `export-wgsl` use required sizes only. `test` also tries optional
-sizes supported by the GPU. Run `niffer <command> --help` for command details.
+Every command compiles both required and optional sizes. `test` skips tests the
+GPU cannot run at an optional size. Run `niffer <command> --help` for command
+details.
 
 ### Read the results
 
@@ -149,9 +150,18 @@ prints up to eight mismatch details per failing test. Totals count each
 function/configuration pair, so a function tested at several sizes or in
 several modes is counted more than once.
 
-- Test failures, compilation errors, and GPU errors produce a nonzero exit status.
-- Skipped tests and an empty filter selection do not count as failures.
-- Review the skips and counts to confirm which tests actually ran.
+Every test at every configuration ends in one of four states:
+
+- **Passed** or **failed**: the test ran, and its values did or did not match.
+- **Errored**: the GPU could not run the test, for example because a required
+  size exceeds a device limit. The remaining tests still run.
+- **Skipped**: the test was not run. A name filter left it out, the GPU cannot
+  run it at an optional size, or the GPU lacks subgroup support the mode needs.
+  Skips are summarized by reason; `--verbose` lists each one.
+
+Failures, errors, and compilation errors produce a nonzero exit status. Skipped
+tests and an empty filter selection do not. Review the skips and counts to
+confirm which tests actually ran.
 
 ### Export WGSL
 
@@ -220,11 +230,13 @@ features = { subgroups = true }
 subgroups = true
 ```
 
-- **Required sizes** must be supported by the GPU; otherwise execution fails.
-- **Optional sizes** are tried when supported. Resource limits can cause skips.
+- **Required sizes** must be supported by the GPU; a test it cannot run at one
+  is reported as an error.
+- **Optional sizes** are tried when supported; a test the GPU cannot run at one
+  is reported as skipped.
 - **Modes** are named combinations of WESL feature flags for testing different
   `@if` branches. Subgroup support is enabled separately with `subgroups = true`;
-  a mode requiring it is skipped on GPUs without support.
+  the tests of a mode requiring it are skipped on GPUs without support.
 
 To keep a shader override equal to the current workgroup size, add
 `size_overrides = ["mylib::context::WORKGROUP_SIZE"]` under `[workgroups]`, using

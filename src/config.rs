@@ -73,10 +73,13 @@
 //! optional_sizes = [257, 511, 512, 1023, 1024]
 //! ```
 //!
-//! - **`sizes`:** required lane counts. Compilation checks these without a GPU;
-//!   execution fails if the GPU cannot support a test at a required size.
-//! - **`optional_sizes`:** additional lane counts to try on the GPU. Unsupported
-//!   sizes or tests are skipped and reported. Set `[]` to disable optional sizes.
+//! - **`sizes`:** required lane counts. Exceeding a resource limit checked
+//!   before execution is an error. Missing subgroup support still skips tests.
+//! - **`optional_sizes`:** additional lane counts to try on the GPU. Exceeding
+//!   a resource limit checked before execution skips the test; other GPU errors
+//!   still count as errors. Set `[]` to disable optional sizes.
+//! - Both lists must compile successfully. Compilation needs no GPU and does
+//!   not check whether the sizes fit your device.
 //! - All sizes must be positive and unique across both lists.
 //!
 //! Tests with no arguments run once per mode, with a single lane.
@@ -115,15 +118,19 @@
 //! - **`name`:** a nonempty label, unique among modes, used in reports and `--mode`.
 //! - **`features`:** boolean values for WESL `@if` flags.
 //! - **`subgroups`:** whether the shader needs GPU subgroup support; defaults to
-//!   `false`. The mode is skipped on GPUs without support.
+//!   `false`. All tests in the mode are skipped if subgroup support is not
+//!   enabled on the device, including tests at required sizes.
 //!
 //! Feature flags and GPU subgroup support are separate settings. Set both when
 //! a conditional branch uses subgroup operations.
 //!
 //! # Use settings from Rust
 //!
-//! The [`Project`] example discovers files, resolves imports, and checks a suite.
-//! Pass the checked suite to [`Suite::run`] to execute it on a GPU.
+//! The [`Project`] example discovers files, resolves imports, and compiles a suite.
+//! Compilation needs no GPU. To execute the compiled tests, pass a
+//! [`Runner`](crate::Runner) to [`CompiledSuite::run`](crate::CompiledSuite::run).
+//! Check [`SuiteReport::is_success`](crate::SuiteReport::is_success) on the
+//! returned report for test failures and execution errors.
 
 use crate::{Mode, SizeOverride, Suite, TestFiles};
 use anyhow::{Context, Result, bail, ensure};
@@ -161,7 +168,7 @@ const DEFAULT_SUFFIX: &str = ".test.wesl";
 /// let modules = files.modules();
 /// let mut router = project.router()?;
 /// router.mount_resolver(niffer::TestFiles::ROOT.parse()?, files);
-/// let checked = project.suite.check(&TestInput { resolver: &router, modules })?;
+/// let compiled = project.suite.compile(&TestInput { resolver: &router, modules })?;
 /// # Ok(())
 /// # }
 /// ```
@@ -214,8 +221,9 @@ impl Project {
     /// - `niffer.toml` contains unknown keys or invalid size override paths.
     /// - Import names are duplicated or use the reserved name `package`.
     ///
-    /// Loading does not verify source directories or suite settings. Call
-    /// [`Self::test_files`] and [`Suite::check`] to check those before execution.
+    /// Loading does not discover tests or validate the suite for compilation.
+    /// Call [`Self::test_files`] to find test sources, then [`Suite::compile`]
+    /// to validate the suite settings and compile the tests before execution.
     pub fn load(dir: &Path) -> Result<Self> {
         let dir = std::path::absolute(dir)?;
 

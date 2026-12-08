@@ -25,7 +25,7 @@ use wesl::{error::ResolveError, resolver::Resolver, syntax::ModulePath};
 /// let mut router = Router::new();
 /// router.mount_resolver("mylib".parse()?, FileResolver::new("shaders"));
 /// router.mount_resolver(TestFiles::ROOT.parse()?, files);
-/// let checked = Suite::default().check(&TestInput { resolver: &router, modules })?;
+/// let compiled = Suite::default().compile(&TestInput { resolver: &router, modules })?;
 /// # Ok(())
 /// # }
 /// ```

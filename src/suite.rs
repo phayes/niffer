@@ -1,6 +1,6 @@
 use crate::{
-    CompileError, CompileOptions, Configuration, Filter, RunError, Runner, TestId, TestInput,
-    TestPlan, TestReport, compile,
+    CompileError, CompileOptions, Configuration, Filter, Runner, TestInput, TestPlan, TestReport,
+    compile,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -31,8 +31,9 @@ pub struct Mode {
     pub name: String,
     /// Values for WESL `@if` flags; see [`CompileOptions::features`].
     pub features: BTreeMap<String, bool>,
-    /// Enables subgroup operations in the shader. [`Suite::run`] skips this
-    /// mode if the device lacks `SUBGROUP`. Set WESL flags separately.
+    /// Enables subgroup operations in the shader. [`CompiledSuite::run`] skips
+    /// this mode's tests if `SUBGROUP` is not enabled on the device. Set WESL
+    /// flags separately.
     pub enable_subgroups: bool,
 }
 
@@ -92,11 +93,13 @@ impl std::str::FromStr for SizeOverride {
     }
 }
 
-/// A project's test settings: feature-flag combinations and workgroup sizes.
+/// Settings for testing shaders with several combinations of feature flags
+/// (modes) and workgroup sizes.
 ///
-/// [`Self::check`] compiles every mode without a GPU. [`Self::run`] then runs
-/// the checked suite, adding optional sizes the device supports and skipping
-/// modes it cannot run.
+/// [`Self::compile`] compiles every mode at required and optional workgroup
+/// sizes without a GPU. Call [`CompiledSuite::run`] on its result to run the
+/// tests. Optional sizes allow testing larger workgroups on capable GPUs
+/// without treating known resource limits on smaller GPUs as errors.
 ///
 /// ```no_run
 /// use niffer::{Filter, Runner, Suite, TestInput, wesl::resolver::VirtualResolver};
@@ -107,11 +110,10 @@ impl std::str::FromStr for SizeOverride {
 ///     "@expects(true) fn test_lane(lane: u32) -> bool { return lane < 1024u; }".into());
 /// let input = TestInput { resolver: &resolver, modules: vec!["package::lanes".parse()?] };
 ///
-/// let suite = Suite::default();
-/// // Compile first, so source errors appear even without a GPU.
-/// let checked = suite.check(&input)?;
+/// // Report compilation errors before selecting a GPU.
+/// let compiled = Suite::default().compile(&input)?;
 /// let runner = pollster::block_on(Runner::new())?;
-/// let report = suite.run(&input, checked, &runner, &Filter::default())?;
+/// let report = compiled.run(&runner, &Filter::default());
 /// assert!(report.is_success());
 /// # Ok(())
 /// # }
@@ -122,10 +124,13 @@ pub struct Suite {
     /// distinct names. Each test module must have tests in at least one mode.
     pub modes: Vec<Mode>,
     /// Required lane counts for tests taking a lane index or builtin struct.
-    /// Values must be positive and unique. Unsupported sizes cause a run error.
+    /// Values must be positive and unique. Exceeding a resource limit checked
+    /// before execution is an error. Missing subgroup support still skips tests.
     pub sizes: Vec<u32>,
     /// Additional lane counts to try when the GPU supports them. Values must
-    /// be positive, unique, and absent from [`Self::sizes`]. Skips are reported.
+    /// be positive, unique, and absent from [`Self::sizes`]. Exceeding a resource
+    /// limit checked before execution skips the test. Other GPU errors still
+    /// count as errors.
     pub optional_sizes: Vec<u32>,
     /// Shader overrides to set to each configuration's lane count, or `1`
     /// for tests with no arguments. An override is ignored when it is absent
@@ -147,63 +152,74 @@ impl Default for Suite {
     }
 }
 
-/// Tests compiled by [`Suite::check`] at the required workgroup sizes.
-/// Pass this report to [`Suite::run`] to run them on a GPU.
+/// Tests prepared by [`Suite::compile`] for every mode and configured size.
+/// Compilation needs no GPU and does not execute tests. Call [`Self::run`]
+/// with a [`Runner`] to execute them and collect their results.
 #[derive(Clone, Debug)]
-pub struct CheckReport {
+pub struct CompiledSuite {
     /// Compiled plan for each mode, in the order configured in the suite.
     pub plans: Vec<(Mode, TestPlan)>,
 }
 
-impl CheckReport {
+impl CompiledSuite {
     /// Counts compiled test/configuration pairs across all modes. A function
     /// tested at several sizes or in several modes is counted once for each.
     pub fn tests(&self) -> usize {
         self.plans.iter().map(|(_, plan)| plan.tests().len()).sum()
     }
+
+    /// Runs the compiled tests on the runner's GPU, one mode at a time.
+    ///
+    /// The report has one outcome for every compiled test, including those
+    /// excluded by `filter`, which are reported as skipped. Missing subgroup
+    /// support also skips tests. Exceeding a checked resource limit skips an
+    /// optional configuration and errors on a required one. Other execution
+    /// errors are recorded for each affected test. See [`Runner::run`] for
+    /// details of each status.
+    ///
+    /// Check [`SuiteReport::is_success`] for failures and errors.
+    pub fn run(&self, runner: &Runner, filter: &Filter) -> SuiteReport {
+        let modes = self
+            .plans
+            .iter()
+            .map(|(mode, plan)| {
+                let report = runner.run_selected(plan, |test| filter.matches(test.id()));
+                let executed_sizes = plan
+                    .tests()
+                    .iter()
+                    .zip(&report.outcomes)
+                    .filter(|(test, outcome)| {
+                        test.id().configuration != INVOCATION && outcome.actual().is_some()
+                    })
+                    .map(|(test, _)| test.workgroup_size())
+                    .collect();
+                ModeReport {
+                    mode: mode.name.clone(),
+                    report,
+                    executed_sizes,
+                }
+            })
+            .collect();
+        SuiteReport {
+            adapter: runner.adapter_info().cloned(),
+            modes,
+        }
+    }
 }
 
-/// A test skipped at an optional size because it exceeds a GPU resource limit.
-#[derive(Clone, Debug)]
-pub struct OmittedTest {
-    /// Identifies the skipped test and configuration.
-    pub id: TestId,
-    /// Explanation of the resource limit that prevented this test from running.
-    pub diagnostic: String,
-}
-
-/// Results or a reason for skipping one mode in [`Suite::run`].
-#[derive(Clone, Debug)]
-pub enum ModeOutcome {
-    /// Execution finished for this mode, possibly with no matching tests.
-    Ran {
-        /// Outcomes of the tests actually executed.
-        report: TestReport,
-        /// Count of test/configuration pairs removed by the name filter.
-        filtered_out: usize,
-        /// Tests skipped at optional sizes because of GPU resource limits.
-        omitted: Vec<OmittedTest>,
-        /// Lane counts actually tested by workgroup tests. Tests with no
-        /// arguments are excluded.
-        executed_sizes: BTreeSet<u32>,
-    },
-    /// The mode was skipped because the device does not support it.
-    Skipped {
-        /// Explanation of why this mode could not run.
-        reason: String,
-    },
-}
-
-/// A mode's name and outcome in a [`SuiteReport`].
+/// One mode's results in a [`SuiteReport`].
 #[derive(Clone, Debug)]
 pub struct ModeReport {
     /// Label from [`Mode::name`].
     pub mode: String,
-    /// Test results or the reason this mode was skipped.
-    pub outcome: ModeOutcome,
+    /// One outcome for every test compiled in this mode.
+    pub report: TestReport,
+    /// Lane counts at which at least one workgroup test passed or failed.
+    /// Errored and skipped tests, and tests with no arguments, are excluded.
+    pub executed_sizes: BTreeSet<u32>,
 }
 
-/// Results from [`Suite::run`], including tests and configurations skipped.
+/// Results from [`CompiledSuite::run`], with one outcome for every compiled test.
 ///
 /// Review the skips as well as the pass count: skipped tests have not been
 /// checked on this GPU.
@@ -211,77 +227,72 @@ pub struct ModeReport {
 pub struct SuiteReport {
     /// GPU adapter information, if available from the runner.
     pub adapter: Option<wgpu::AdapterInfo>,
-    /// Optional sizes skipped in every mode because they exceed the device
-    /// limits for total lanes or lanes along the X axis.
-    pub skipped_sizes: Vec<u32>,
-    /// Outcomes in suite order. In a partial report, only completed or skipped
-    /// modes are included.
+    /// Results for each mode, in suite order.
     pub modes: Vec<ModeReport>,
 }
 
 impl SuiteReport {
-    /// Counts passing test/configuration pairs across the modes that ran.
+    /// Counts passing test/configuration pairs across all modes.
     pub fn passed(&self) -> usize {
-        self.reports().map(TestReport::passed).sum()
+        self.modes.iter().map(|mode| mode.report.passed()).sum()
     }
 
-    /// Counts failing test/configuration pairs across the modes that ran.
+    /// Counts failing test/configuration pairs across all modes.
     pub fn failed(&self) -> usize {
-        self.reports().map(TestReport::failed).sum()
+        self.modes.iter().map(|mode| mode.report.failed()).sum()
     }
 
-    /// Returns true if no recorded test failed, even if no tests ran.
-    /// Skipped modes, sizes, and tests do not count as failures.
+    /// Counts test/configuration pairs with errors across all modes.
+    pub fn errored(&self) -> usize {
+        self.modes.iter().map(|mode| mode.report.errored()).sum()
+    }
+
+    /// Counts skipped test/configuration pairs across all modes.
+    pub fn skipped(&self) -> usize {
+        self.modes.iter().map(|mode| mode.report.skipped()).sum()
+    }
+
+    /// Returns true if no test failed or errored, even if no tests ran.
+    /// Skipped tests do not count against success.
     pub fn is_success(&self) -> bool {
-        self.failed() == 0
-    }
-
-    // Visit completed modes only; skipped modes have no test results.
-    fn reports(&self) -> impl Iterator<Item = &TestReport> {
-        self.modes.iter().filter_map(|mode| match &mode.outcome {
-            ModeOutcome::Ran { report, .. } => Some(report),
-            ModeOutcome::Skipped { .. } => None,
-        })
+        self.failed() == 0 && self.errored() == 0
     }
 }
 
-/// An error that prevented a suite from compiling or completing execution.
-/// Unexpected test results are recorded separately; check [`SuiteReport::is_success`].
+/// Why [`Suite::compile`] could not prepare the suite for execution.
 #[derive(Debug)]
 pub enum SuiteError {
     /// Invalid suite settings, such as duplicate mode names or zero sizes.
     Invalid(String),
-    /// Compilation failed in one mode.
-    Compile {
-        /// Name of the mode that failed to compile.
-        mode: String,
-        /// Details of the compilation error.
-        error: CompileError,
-    },
+    /// Every mode that failed to compile, paired with its error, in suite order.
+    /// The displayed text groups identical problems within each mode by test
+    /// module, then groups matching messages across modes, naming all affected
+    /// modes. Messages match only when their module names also match.
+    Compile(Vec<(String, CompileError)>),
     /// Modules with no active `test_` functions in any mode. Check that the
     /// configured modes enable the `@if` flags used by their tests.
     Untested(Vec<String>),
-    /// A GPU error stopped execution of a mode.
-    Run {
-        /// Name of the interrupted mode.
-        mode: String,
-        /// Error details and results completed within the interrupted mode.
-        error: Box<RunError>,
-        /// Results and skips recorded before the interrupted mode.
-        report: Box<SuiteReport>,
-    },
 }
 
 impl fmt::Display for SuiteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(message) => f.write_str(message),
-            Self::Compile { mode, error } => write!(f, "mode {mode}: {error}"),
+            Self::Compile(failures) => {
+                // Module names are already included in each message. Group matching
+                // messages across modes and name every mode that produced them.
+                let messages = failures.iter().flat_map(|(mode, error)| {
+                    error
+                        .messages()
+                        .into_iter()
+                        .map(move |message| (mode.as_str(), message))
+                });
+                f.write_str(&crate::grouped_messages(messages, "mode", "modes").join("\n"))
+            }
             Self::Untested(modules) => write!(
                 f,
                 "test module(s) {modules:?} have no test_ functions under any mode"
             ),
-            Self::Run { mode, error, .. } => write!(f, "mode {mode}: {error}"),
         }
     }
 }
@@ -289,143 +300,62 @@ impl fmt::Display for SuiteError {
 impl std::error::Error for SuiteError {}
 
 impl Suite {
-    /// Checks all modes at the required sizes in [`Self::sizes`], without a GPU.
-    /// Each input module must contain tests in at least one mode. Optional
-    /// sizes are not checked here.
+    /// Compiles all modes at every size in [`Self::sizes`] and
+    /// [`Self::optional_sizes`], without a GPU. Each input module must
+    /// contain tests in at least one mode. Optional sizes must compile too;
+    /// GPU resource limits are checked when [`CompiledSuite::run`] executes
+    /// the tests. No tests run during compilation.
     ///
     /// # Errors
     ///
     /// - [`SuiteError::Invalid`]: suite settings are invalid.
-    /// - [`SuiteError::Compile`]: compilation failed in a mode.
-    /// - [`SuiteError::Untested`]: a module has no tests in any mode.
-    pub fn check(&self, input: &TestInput<'_>) -> Result<CheckReport, SuiteError> {
+    /// - [`SuiteError::Compile`]: compilation failed in one or more modes.
+    ///   All modes are attempted; the error lists only those that failed. Each
+    ///   mode reports invalid inputs or settings, or the first problem found
+    ///   in each failing module.
+    /// - [`SuiteError::Untested`]: compilation succeeded, but one or more
+    ///   modules have no active tests in any mode.
+    pub fn compile(&self, input: &TestInput<'_>) -> Result<CompiledSuite, SuiteError> {
         self.validate()?;
-        let plans = self
-            .modes
-            .iter()
-            .map(|mode| Ok((mode.clone(), self.compile_mode(input, mode, &self.sizes)?)))
-            .collect::<Result<Vec<_>, SuiteError>>()?;
-        ensure_every_module_tested(&plans)?;
-        Ok(CheckReport { plans })
-    }
 
-    /// Compiles a single mode at the supplied lane counts without using a GPU.
-    ///
-    /// Use this to inspect or export a plan at sizes other than [`Self::sizes`].
-    /// No-argument tests are also included. Modules with no active tests are
-    /// recorded in [`TestPlan::modules_without_tests`]; this method does not
-    /// perform the cross-mode coverage check that [`Self::check`] does.
-    pub fn compile_mode(
-        &self,
-        input: &TestInput<'_>,
-        mode: &Mode,
-        sizes: &[u32],
-    ) -> Result<TestPlan, SuiteError> {
-        let options = CompileOptions {
-            invocation: self.configuration(INVOCATION.into(), 1),
-            workgroups: sizes
-                .iter()
-                .map(|&size| self.configuration(format!("workgroup_size={size}"), size))
-                .collect(),
-            features: mode.features.clone(),
-            enable_subgroups: mode.enable_subgroups,
-            // Allow flags to disable a module's tests in this mode. `check`
-            // verifies that another mode includes them.
-            allow_modules_without_tests: true,
-        };
-        compile(input, &options).map_err(|error| SuiteError::Compile {
-            mode: mode.name.clone(),
-            error,
-        })
-    }
-
-    /// Executes a checked suite on the runner's GPU, reporting results and skips.
-    ///
-    /// `checked` must come from [`Self::check`] on the same `input` and suite.
-    /// The name filter limits execution, not compilation. Unexpected return
-    /// values appear in the report and do not stop later tests; check
-    /// [`SuiteReport::is_success`] for assertion failures.
-    ///
-    /// # Device support and skips
-    ///
-    /// - Optional sizes are included when the GPU supports them.
-    /// - Modes requiring [`Mode::enable_subgroups`] are skipped when the device
-    ///   lacks `SUBGROUP`.
-    /// - Tests exceeding GPU resource limits at optional sizes are skipped.
-    /// - At required sizes, exceeded limits stop execution with [`SuiteError::Run`].
-    ///
-    /// # Errors
-    ///
-    /// Compilation at additional sizes can return [`SuiteError::Compile`].
-    /// GPU failures return [`SuiteError::Run`], which includes completed modes
-    /// and partial results from the interrupted mode.
-    pub fn run(
-        &self,
-        input: &TestInput<'_>,
-        checked: CheckReport,
-        runner: &Runner,
-        filter: &Filter,
-    ) -> Result<SuiteReport, SuiteError> {
-        // Separate optional sizes supported by the device from reported skips.
-        let (optional, skipped_sizes) = self.split_optional_sizes(&runner.limits());
-        let mut report = SuiteReport {
-            adapter: runner.adapter_info().cloned(),
-            skipped_sizes,
-            modes: Vec::new(),
-        };
-        let sizes: Vec<u32> = self.sizes.iter().chain(&optional).copied().collect();
-
-        for (mode, plan) in checked.plans {
-            if mode.enable_subgroups && !runner.supports_subgroups() {
-                report.modes.push(ModeReport {
-                    mode: mode.name,
-                    outcome: ModeOutcome::Skipped {
-                        reason: "adapter does not support SUBGROUP".into(),
-                    },
-                });
-                continue;
-            }
-
-            // Reuse the checked plan unless supported optional sizes need adding.
-            let mut plan = if optional.is_empty() {
-                plan
-            } else {
-                self.compile_mode(input, &mode, &sizes)?
-            };
-
-            // Count name-filter exclusions separately from resource-limit skips.
-            let before = plan.tests().len();
-            plan.retain(|test| filter.matches(test.id()));
-            let filtered_out = before - plan.tests().len();
-            let omitted =
-                omit_unsupported_optional(&mut plan, &optional, |test| runner.check_limits(test));
-            let executed_sizes = plan
-                .tests()
-                .iter()
-                .filter(|test| test.id().configuration != INVOCATION)
-                .map(|test| test.workgroup_size())
-                .collect();
-
-            match runner.run(&plan) {
-                Ok(tests) => report.modes.push(ModeReport {
-                    mode: mode.name,
-                    outcome: ModeOutcome::Ran {
-                        report: tests,
-                        filtered_out,
-                        omitted,
-                        executed_sizes,
-                    },
-                }),
-                Err(error) => {
-                    return Err(SuiteError::Run {
-                        mode: mode.name,
-                        error: Box::new(error),
-                        report: Box::new(report),
-                    });
-                }
+        // Keep compiling after a failure to report errors from every mode.
+        let mut plans = Vec::new();
+        let mut failures = Vec::new();
+        for mode in &self.modes {
+            match self.compile_mode(input, mode) {
+                Ok(plan) => plans.push((mode.clone(), plan)),
+                Err(error) => failures.push((mode.name.clone(), error)),
             }
         }
-        Ok(report)
+        if !failures.is_empty() {
+            return Err(SuiteError::Compile(failures));
+        }
+        ensure_every_module_tested(&plans)?;
+        Ok(CompiledSuite { plans })
+    }
+
+    // Compile one mode at every required and optional size. Modules with no
+    // active tests in this mode are recorded in the plan, not rejected.
+    fn compile_mode(&self, input: &TestInput<'_>, mode: &Mode) -> Result<TestPlan, CompileError> {
+        let sized = |sizes: &[u32], required| {
+            sizes
+                .iter()
+                .map(|&size| Configuration {
+                    required,
+                    ..self.configuration(format!("workgroup_size={size}"), size)
+                })
+                .collect::<Vec<_>>()
+        };
+        let options = CompileOptions {
+            invocation: self.configuration(INVOCATION.into(), 1),
+            workgroups: [sized(&self.sizes, true), sized(&self.optional_sizes, false)].concat(),
+            features: mode.features.clone(),
+            enable_subgroups: mode.enable_subgroups,
+            // Feature flags may disable all tests in this mode. Suite::compile
+            // later requires each module to have tests in at least one mode.
+            allow_modules_without_tests: true,
+        };
+        compile(input, &options)
     }
 
     // Require distinct mode labels and positive, nonoverlapping size lists.
@@ -452,15 +382,6 @@ impl Suite {
             }
         }
         Ok(())
-    }
-
-    // Partition optional sizes into supported and skipped lists, checking
-    // both the total lane limit and the limit along the X axis.
-    fn split_optional_sizes(&self, limits: &wgpu::Limits) -> (Vec<u32>, Vec<u32>) {
-        self.optional_sizes.iter().partition(|&&size| {
-            size <= limits.max_compute_invocations_per_workgroup
-                && size <= limits.max_compute_workgroup_size_x
-        })
     }
 
     // Create a configuration and set all size-dependent overrides to its lane count.
@@ -497,30 +418,6 @@ fn ensure_every_module_tested(plans: &[(Mode, TestPlan)]) -> Result<(), SuiteErr
     }
 }
 
-// Remove optional configurations that fail the resource check, recording
-// each reason. Keep required configurations so execution reports an error.
-fn omit_unsupported_optional(
-    plan: &mut TestPlan,
-    optional: &[u32],
-    mut check: impl FnMut(&crate::PlannedTest) -> anyhow::Result<()>,
-) -> Vec<OmittedTest> {
-    let mut omitted = Vec::new();
-    plan.retain(|test| {
-        if test.id().configuration != INVOCATION
-            && optional.contains(&test.workgroup_size())
-            && let Err(error) = check(test)
-        {
-            omitted.push(OmittedTest {
-                id: test.id().clone(),
-                diagnostic: format!("{error:#}"),
-            });
-            return false;
-        }
-        true
-    });
-    omitted
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,25 +437,33 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_optional_cases_are_reported_but_baseline_remains_mandatory() {
-        let resolver =
-            resolver("@expects(true) fn test_lane(lane: u32) -> bool { return lane >= 0u; }");
+    fn optional_sizes_are_compiled_but_only_baseline_sizes_are_mandatory() {
+        // Both size lists must compile. Only baseline sizes and no-argument
+        // tests are marked as required for the runner's resource checks.
+        let resolver = resolver(
+            "@expects(true) fn test_lane(lane: u32) -> bool { return lane >= 0u; }
+             @expects(true) fn test_single() -> bool { return true; }",
+        );
         let suite = Suite {
             sizes: vec![256],
             optional_sizes: vec![257],
             ..Default::default()
         };
-        let mut plan = suite
-            .compile_mode(&input(&resolver), &suite.modes[0], &[256, 257])
-            .unwrap();
-        let omitted = omit_unsupported_optional(&mut plan, &suite.optional_sizes, |_| {
-            anyhow::bail!("scratch limit")
-        });
-        assert_eq!(plan.tests().len(), 1);
-        assert_eq!(plan.tests()[0].id().configuration, "workgroup_size=256");
-        assert_eq!(omitted.len(), 1);
-        assert_eq!(omitted[0].id.configuration, "workgroup_size=257");
-        assert_eq!(omitted[0].diagnostic, "scratch limit");
+        let compiled = suite.compile(&input(&resolver)).unwrap();
+        let tests: Vec<_> = compiled.plans[0]
+            .1
+            .tests()
+            .iter()
+            .map(|test| (test.id().configuration.as_str(), test.is_required()))
+            .collect();
+        assert_eq!(
+            tests,
+            [
+                ("invocation", true),
+                ("workgroup_size=256", true),
+                ("workgroup_size=257", false),
+            ]
+        );
     }
 
     #[test]
@@ -570,15 +475,56 @@ mod tests {
             modes,
             ..Default::default()
         };
-        let checked = suite(vec![Mode::new("plain"), extra.clone()])
-            .check(&input(&resolver))
+        let compiled = suite(vec![Mode::new("plain"), extra.clone()])
+            .compile(&input(&resolver))
             .unwrap();
-        assert_eq!(checked.plans[0].1.tests().len(), 0);
-        assert_eq!(checked.plans[1].1.tests().len(), 1);
-        match suite(vec![Mode::new("plain")]).check(&input(&resolver)) {
+        assert_eq!(compiled.plans[0].1.tests().len(), 0);
+        assert_eq!(compiled.plans[1].1.tests().len(), 1);
+        match suite(vec![Mode::new("plain")]).compile(&input(&resolver)) {
             Err(SuiteError::Untested(modules)) => assert_eq!(modules, ["package::tests"]),
             other => panic!("expected an untested module, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn compile_errors_from_every_mode_are_reported_once_each() {
+        // The shared error should appear once with both mode names. The
+        // second module adds an error only when the `extra` flag is enabled.
+        let mut resolver = resolver("fn test_always() -> u32 { return 1u; }");
+        resolver.add_module(
+            "package::gated".parse().unwrap(),
+            "@expects(1u) fn test_ok() -> u32 { return 1u; }
+             @if(extra) fn test_gated() -> u32 { return 1u; }"
+                .into(),
+        );
+        let mut extra = Mode::new("extra");
+        extra.features.insert("extra".into(), true);
+        let suite = Suite {
+            modes: vec![Mode::new("plain"), extra],
+            ..Default::default()
+        };
+        let error = suite
+            .compile(&TestInput {
+                resolver: &resolver,
+                modules: vec![
+                    "package::tests".parse().unwrap(),
+                    "package::gated".parse().unwrap(),
+                ],
+            })
+            .unwrap_err();
+
+        let SuiteError::Compile(failures) = &error else {
+            panic!("expected compile errors, got {error:?}");
+        };
+        let modes: Vec<_> = failures.iter().map(|(mode, _)| mode.as_str()).collect();
+        assert_eq!(modes, ["plain", "extra"]);
+        assert_eq!(
+            error.to_string(),
+            "modes plain, extra: in test module package::tests: \
+             test_always: test functions require @expects(...)\n\
+             mode extra: in test module package::gated: \
+             test_gated: test functions require @expects(...)"
+        );
     }
 
     #[test]
@@ -595,11 +541,12 @@ mod tests {
         );
         let suite = Suite {
             sizes: vec![3, 8],
+            optional_sizes: vec![16],
             size_overrides: vec!["package::context::SIZE".parse().unwrap()],
             ..Default::default()
         };
-        let checked = suite.check(&input(&resolver)).unwrap();
-        let constants: Vec<_> = checked.plans[0]
+        let compiled = suite.compile(&input(&resolver)).unwrap();
+        let constants: Vec<_> = compiled.plans[0]
             .1
             .tests()
             .iter()
@@ -615,7 +562,8 @@ mod tests {
             [
                 ("invocation".into(), vec![(key.clone(), 1.0)]),
                 ("workgroup_size=3".into(), vec![(key.clone(), 3.0)]),
-                ("workgroup_size=8".into(), vec![(key, 8.0)]),
+                ("workgroup_size=8".into(), vec![(key.clone(), 8.0)]),
+                ("workgroup_size=16".into(), vec![(key, 16.0)]),
             ]
         );
         // Removing the configuration value leaves SIZE unset, which must fail compilation.
@@ -624,16 +572,20 @@ mod tests {
             ..suite
         };
         assert!(matches!(
-            unset.check(&input(&resolver)),
-            Err(SuiteError::Compile { .. })
+            unset.compile(&input(&resolver)),
+            Err(SuiteError::Compile(_))
         ));
     }
 
     #[test]
     fn invalid_settings_are_rejected_before_compiling() {
         let resolver = resolver("@expects(true) fn test_ok() -> bool { return true; }");
-        let invalid =
-            |suite: Suite| matches!(suite.check(&input(&resolver)), Err(SuiteError::Invalid(_)));
+        let invalid = |suite: Suite| {
+            matches!(
+                suite.compile(&input(&resolver)),
+                Err(SuiteError::Invalid(_))
+            )
+        };
         assert!(invalid(Suite {
             modes: Vec::new(),
             ..Default::default()
@@ -652,22 +604,6 @@ mod tests {
             ..Default::default()
         }));
         assert!(!invalid(Suite::default()));
-    }
-
-    #[test]
-    fn optional_sizes_follow_both_device_limits() {
-        let suite = Suite::default();
-        let split = |invocations, x| {
-            suite.split_optional_sizes(&wgpu::Limits {
-                max_compute_invocations_per_workgroup: invocations,
-                max_compute_workgroup_size_x: x,
-                ..Default::default()
-            })
-        };
-        assert_eq!(split(256, 256), (vec![], vec![257, 511, 512, 1023, 1024]));
-        assert_eq!(split(1024, 512), (vec![257, 511, 512], vec![1023, 1024]));
-        assert_eq!(split(1024, 1024), (vec![257, 511, 512, 1023, 1024], vec![]));
-        assert_eq!(split(300, 1024), (vec![257], vec![511, 512, 1023, 1024]));
     }
 
     #[test]

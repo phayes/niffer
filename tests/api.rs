@@ -1,5 +1,6 @@
 use niffer::{
-    CompileOptions, Component, Configuration, ScalarValue as S, TestInput, ValueShape, wesl,
+    CompileOptions, Component, Configuration, ScalarValue as S, SkipReason, Status, TestInput,
+    ValueShape, wesl,
 };
 use wesl::resolver::VirtualResolver;
 
@@ -21,6 +22,15 @@ fn compile_with(
         },
         options,
     )
+}
+
+// Extract the single module error expected by these tests. Panic for invalid
+// inputs or settings, or if the number of failing modules is not one.
+fn module_error(error: niffer::CompileError) -> niffer::ModuleError {
+    match error {
+        niffer::CompileError::Modules(mut errors) if errors.len() == 1 => errors.remove(0),
+        other => panic!("expected one module error, got {other:?}"),
+    }
 }
 
 #[test]
@@ -118,9 +128,119 @@ fn invalid_expectations_and_signatures_fail_during_compilation() {
         "@expects(array(vec2u(1u))) fn test_bad() -> array<vec2u, 1> { return array<vec2u, 1>(); }",
         "fn helper() -> bool { return true; }",
     ] {
-        let error = compile(source).unwrap_err();
-        assert_eq!(error.module.as_deref(), Some("package::tests"));
+        let error = module_error(compile(source).unwrap_err());
+        assert_eq!(error.module, "package::tests");
     }
+}
+
+#[test]
+fn every_failing_module_is_reported_in_input_order() {
+    let sources = [
+        (
+            "package::missing_import",
+            "import package::nowhere::f; @expects(1u) fn test_a() -> u32 { return f(); }",
+        ),
+        (
+            "package::good",
+            "@expects(1u) fn test_b() -> u32 { return 1u; }",
+        ),
+        (
+            "package::no_expectation",
+            "fn test_c() -> u32 { return 1u; }",
+        ),
+        (
+            "package::type_error",
+            "@expects(1u) fn test_d() -> u32 { return 1.5; }",
+        ),
+    ];
+    let mut resolver = VirtualResolver::new();
+    for (path, source) in sources {
+        resolver.add_module(path.parse().unwrap(), source.into());
+    }
+    let error = niffer::compile(
+        &TestInput {
+            resolver: &resolver,
+            modules: sources.map(|(path, _)| path.parse().unwrap()).to_vec(),
+        },
+        &CompileOptions::default(),
+    )
+    .unwrap_err();
+
+    // Report all failing modules in input order, omitting the successful one.
+    let niffer::CompileError::Modules(errors) = &error else {
+        panic!("expected module errors, got {error:?}");
+    };
+    let modules: Vec<_> = errors.iter().map(|e| e.module.as_str()).collect();
+    assert_eq!(
+        modules,
+        [
+            "package::missing_import",
+            "package::no_expectation",
+            "package::type_error"
+        ]
+    );
+    assert!(
+        errors[1]
+            .diagnostic
+            .contains("test_c: test functions require @expects(...)"),
+        "{error}"
+    );
+    let text = error.to_string();
+    for module in modules {
+        assert!(
+            text.contains(&format!("in test module {module}: ")),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_problem_shared_by_several_modules_is_displayed_once() {
+    // Test modules a and b import the same library module with a syntax error.
+    // The third test module, own, has a test with no expected result (@expects).
+    let mut resolver = VirtualResolver::new();
+    for (path, source) in [
+        ("package::shared", "fn broken( -> u32 { return 1u; }"),
+        (
+            "package::a",
+            "import package::shared::broken; @expects(1u) fn test_a() -> u32 { return broken(); }",
+        ),
+        ("package::own", "fn test_own() -> u32 { return 1u; }"),
+        (
+            "package::b",
+            "import package::shared::broken; @expects(1u) fn test_b() -> u32 { return broken(); }",
+        ),
+    ] {
+        resolver.add_module(path.parse().unwrap(), source.into());
+    }
+    let error = niffer::compile(
+        &TestInput {
+            resolver: &resolver,
+            modules: ["package::a", "package::own", "package::b"]
+                .map(|path| path.parse().unwrap())
+                .to_vec(),
+        },
+        &CompileOptions::default(),
+    )
+    .unwrap_err();
+
+    // The error still lists every failing module separately.
+    let niffer::CompileError::Modules(errors) = &error else {
+        panic!("expected module errors, got {error:?}");
+    };
+    assert_eq!(errors.len(), 3);
+    assert_eq!(errors[0].diagnostic, errors[2].diagnostic);
+
+    // The displayed text shows the shared problem once, naming both test modules
+    // that import the library. The third module's problem appears separately.
+    let shared = &errors[0].diagnostic;
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "in test modules package::a, package::b: {shared}\n\
+             in test module package::own: test_own: test functions require @expects(...)"
+        )
+    );
 }
 
 #[test]
@@ -135,8 +255,8 @@ fn every_result_type_requires_an_expectation() {
     ] {
         for arguments in ["", "lane: u32"] {
             let source = format!("fn test_missing({arguments}) -> {ty} {{ return {value}; }}");
-            let error = compile(&source).unwrap_err();
-            assert_eq!(error.module.as_deref(), Some("package::tests"));
+            let error = module_error(compile(&source).unwrap_err());
+            assert_eq!(error.module, "package::tests");
             assert!(
                 error
                     .diagnostic
@@ -218,13 +338,16 @@ fn plan_retains_original_function_ranges_and_rejects_ambiguous_inputs() {
     assert!(source[plan.tests()[0].source_range()].contains("fn test_one"));
     let mut options = CompileOptions::default();
     options.workgroups[0].name = options.invocation.name.clone();
-    assert!(compile_with(source, &options).unwrap_err().module.is_none());
+    assert!(matches!(
+        compile_with(source, &options).unwrap_err(),
+        niffer::CompileError::Invalid(_)
+    ));
     options = CompileOptions::default();
     options.workgroups[0].workgroup_size = 0;
     assert!(compile_with(source, &options).is_err());
     let resolver = VirtualResolver::new();
     for modules in [vec![], vec!["package::a".parse().unwrap(); 2]] {
-        assert!(
+        assert!(matches!(
             niffer::compile(
                 &TestInput {
                     resolver: &resolver,
@@ -232,10 +355,9 @@ fn plan_retains_original_function_ranges_and_rejects_ambiguous_inputs() {
                 },
                 &CompileOptions::default()
             )
-            .unwrap_err()
-            .module
-            .is_none()
-        );
+            .unwrap_err(),
+            niffer::CompileError::Invalid(_)
+        ));
     }
 }
 
@@ -261,8 +383,7 @@ fn gpu_reports_values_and_isolates_private_and_workgroup_state() {
     let plan = compile_with(source, &options).unwrap();
     let report = pollster::block_on(niffer::Runner::new())
         .unwrap()
-        .run(&plan)
-        .unwrap();
+        .run(&plan);
     assert_eq!(report.passed(), 6);
     assert_eq!(report.failed(), 5);
     let array = report
@@ -270,18 +391,18 @@ fn gpu_reports_values_and_isolates_private_and_workgroup_state() {
         .iter()
         .find(|o| o.id.function == "test_array_mismatch")
         .unwrap();
-    assert_eq!(array.failures.len(), 1);
-    assert_eq!(array.failures[0].component, Component::Array(4));
-    assert_eq!(array.failures[0].actual, S::U32(6));
+    assert_eq!(array.failures().len(), 1);
+    assert_eq!(array.failures()[0].component, Component::Array(4));
+    assert_eq!(array.failures()[0].actual, S::U32(6));
     let bools = report
         .outcomes
         .iter()
         .find(|o| o.id.function == "test_bool_array")
         .unwrap();
-    assert_eq!(bools.actual[0].components[1], S::Bool(false));
-    assert_eq!(bools.failures.len(), 1);
+    assert_eq!(bools.actual().unwrap()[0].components[1], S::Bool(false));
+    assert_eq!(bools.failures().len(), 1);
     assert_eq!(
-        (bools.failures[0].lane, &bools.failures[0].component),
+        (bools.failures()[0].lane, &bools.failures()[0].component),
         (2, &Component::Array(3))
     );
     assert!(!report.is_success());
@@ -290,27 +411,152 @@ fn gpu_reports_values_and_isolates_private_and_workgroup_state() {
         .iter()
         .find(|o| o.id.function == "test_float")
         .unwrap();
-    assert_eq!(float.failures[0].actual, S::F32(1.5));
+    assert_eq!(float.failures()[0].actual, S::F32(1.5));
     let matrix = report
         .outcomes
         .iter()
         .find(|o| o.id.function == "test_matrix")
         .unwrap();
     assert_eq!(
-        matrix.failures[0].component,
+        matrix.failures()[0].component,
         Component::Matrix { column: 1, row: 1 }
     );
-    assert_eq!(matrix.failures[0].expected, S::F32(5.0));
+    assert_eq!(matrix.failures()[0].expected, S::F32(5.0));
     let lanes = report
         .outcomes
         .iter()
         .find(|o| o.id.function == "test_lane")
         .unwrap();
-    assert_eq!(lanes.actual.len(), 4);
+    assert_eq!(lanes.actual().unwrap().len(), 4);
     assert_eq!(
-        lanes.failures.iter().map(|f| f.lane).collect::<Vec<_>>(),
+        lanes.failures().iter().map(|f| f.lane).collect::<Vec<_>>(),
         vec![1, 3]
     );
+}
+
+// Labels each status or skip reason for concise assertions.
+fn label(outcome: &niffer::TestOutcome) -> &'static str {
+    match &outcome.status {
+        Status::Passed { .. } => "pass",
+        Status::Failed { .. } => "fail",
+        Status::Errored { .. } => "error",
+        Status::Skipped(SkipReason::Filtered) => "filtered",
+        Status::Skipped(SkipReason::DeviceLimit { .. }) => "limit",
+        Status::Skipped(SkipReason::MissingFeature(_)) => "feature",
+    }
+}
+
+// Requests the default device limits so assertions do not depend on the
+// adapter's maximums: 256 lanes per workgroup and 128 MiB per storage binding.
+fn default_limit_runner() -> niffer::Runner {
+    use niffer::wgpu;
+    pollster::block_on(async {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = instance.request_adapter(&Default::default()).await.unwrap();
+        let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
+        niffer::Runner::from_device(device, queue)
+    })
+}
+
+#[test]
+fn gpu_reports_one_outcome_per_test_when_some_cannot_run() {
+    let source = "@group(1) @binding(0) var<storage, read_write> table: array<u32>;
+        @expects(1u) fn test_before(lane: u32) -> u32 { return 1u; }
+        // 1 GiB exceeds the 128 MiB storage binding limit requested by this test.
+        @buffer(table, 0x10000000u, 0u)
+        @expects(0u) fn test_too_big(lane: u32) -> u32 { return table[lane]; }
+        @expects(2u) fn test_left_out(lane: u32) -> u32 { return 2u; }
+        @expects(3u) fn test_after(lane: u32) -> u32 { return 3u; }";
+    let mut optional = Configuration::new("optional", 512);
+    optional.required = false;
+    let options = CompileOptions {
+        workgroups: vec![
+            Configuration::new("four", 4),
+            Configuration::new("required", 512),
+            optional,
+            Configuration::new("eight", 8),
+        ],
+        ..Default::default()
+    };
+    let plan = compile_with(source, &options).unwrap();
+    let report =
+        default_limit_runner().run_selected(&plan, |test| test.id().function != "test_left_out");
+
+    // Every planned test is reported, in plan order, whatever happened to it.
+    let ids: Vec<_> = report.outcomes.iter().map(|o| &o.id).collect();
+    let planned: Vec<_> = plan.tests().iter().map(|t| t.id()).collect();
+    assert_eq!(ids, planned);
+    let labels: Vec<_> = report
+        .outcomes
+        .iter()
+        .map(|o| (o.id.configuration.as_str(), label(o)))
+        .collect();
+    let each = |configuration, labels: [&'static str; 4]| labels.map(|l| (configuration, l));
+    assert_eq!(
+        labels,
+        [
+            // An error in one test leaves its neighbours running.
+            each("four", ["pass", "error", "filtered", "pass"]),
+            // 512 lanes exceed the device limit: an error where required,
+            // a skip where optional.
+            each("required", ["error", "error", "filtered", "error"]),
+            each("optional", ["limit", "limit", "filtered", "limit"]),
+            each("eight", ["pass", "error", "filtered", "pass"]),
+        ]
+        .concat(),
+        "{report:#?}"
+    );
+    assert_eq!(
+        (
+            report.passed(),
+            report.failed(),
+            report.errored(),
+            report.skipped()
+        ),
+        (4, 0, 5, 7)
+    );
+    assert!(!report.is_success());
+    let Status::Errored { diagnostic } = &report.outcomes[1].status else {
+        unreachable!()
+    };
+    assert!(diagnostic.contains("storage buffer"), "{diagnostic}");
+}
+
+#[test]
+fn gpu_rejecting_one_pipeline_leaves_other_tests_running() {
+    // Eight test buffers plus the result buffer exceed the device's default
+    // limit of eight storage buffers per shader stage. Compilation and the
+    // runner's initial checks accept this; GPU pipeline validation rejects it.
+    let buffers: Vec<_> = (0..8).map(|i| format!("b{i}")).collect();
+    let declarations: String = buffers
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            format!("@group(1) @binding({i}) var<storage, read_write> {b}: array<u32>;\n")
+        })
+        .collect();
+    let attributes: String = buffers
+        .iter()
+        .map(|b| format!("@buffer({b}, 1u, 1u) "))
+        .collect();
+    let sum = buffers
+        .iter()
+        .map(|b| format!("{b}[0]"))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let source = format!(
+        "{declarations}
+        @expects(1u) fn test_before() -> u32 {{ return 1u; }}
+        {attributes}
+        @expects(8u) fn test_too_many_buffers() -> u32 {{ return {sum}; }}
+        @buffer(b0, 1u, 3u)
+        @expects(3u) fn test_after() -> u32 {{ return b0[0]; }}"
+    );
+    let plan = compile(&source).unwrap();
+    let report = default_limit_runner().run(&plan);
+    let labels: Vec<_> = report.outcomes.iter().map(label).collect();
+    assert_eq!(labels, ["pass", "error", "pass"], "{report:#?}");
 }
 
 #[test]
@@ -351,8 +597,7 @@ fn gpu_storage_buffers_are_filled_fresh_and_shared_with_setup_steps() {
     assert_eq!(fill.storage_buffer_bytes(), vec![12]);
     let report = pollster::block_on(niffer::Runner::new())
         .unwrap()
-        .run(&plan)
-        .unwrap();
+        .run(&plan);
     assert!(report.is_success(), "{report:#?}");
     assert_eq!(report.passed(), 5);
 }
@@ -434,7 +679,7 @@ fn invalid_storage_buffers_and_setup_fail_with_their_reason() {
             "only allowed on test_ functions",
         ),
     ] {
-        let error = compile(&source).unwrap_err();
+        let error = module_error(compile(&source).unwrap_err());
         assert!(
             error.diagnostic.contains(reason),
             "expected `{reason}` for {source}, got: {}",
@@ -602,7 +847,7 @@ fn pipeline_override_misuse_fails_during_compilation() {
         ),
     ] {
         let source = format!("const LIMIT = 4u; {CAPACITY_SOURCE} {attributes} {fill}");
-        let error = compile(&source).unwrap_err();
+        let error = module_error(compile(&source).unwrap_err());
         assert!(
             error.diagnostic.contains("test_bad") && error.diagnostic.contains(message),
             "{attributes}: {error}"
@@ -615,8 +860,7 @@ fn pipeline_override_misuse_fails_during_compilation() {
         @expects(4u) fn test_ok() -> u32 {{ return helper(); }}"
     );
     assert!(
-        compile(&source)
-            .unwrap_err()
+        module_error(compile(&source).unwrap_err())
             .diagnostic
             .contains("only allowed on test_ functions")
     );
@@ -625,7 +869,7 @@ fn pipeline_override_misuse_fails_during_compilation() {
     let mut options = CompileOptions::default();
     options.invocation.constants.insert("CAPACITY".into(), 4.0);
     let source = format!("{CAPACITY_SOURCE} @pipeline_override(CAPACITY, 4u) @expects(4u) {fill}");
-    let error = compile_with(&source, &options).unwrap_err();
+    let error = module_error(compile_with(&source, &options).unwrap_err());
     assert!(
         error
             .diagnostic
@@ -638,8 +882,7 @@ fn pipeline_override_misuse_fails_during_compilation() {
 fn modules_without_tests_are_listed_only_when_allowed() {
     let source = "@if(extra) @expects(1u) fn test_extra() -> u32 { return 1u; }";
     assert!(
-        compile(source)
-            .unwrap_err()
+        module_error(compile(source).unwrap_err())
             .diagnostic
             .contains("has no test_ functions")
     );
@@ -671,8 +914,7 @@ fn gpu_applies_each_tests_override_values() {
     let plan = compile_with(&source, &options).unwrap();
     let report = pollster::block_on(niffer::Runner::new())
         .unwrap()
-        .run(&plan)
-        .unwrap();
+        .run(&plan);
     assert_eq!(report.passed(), 3, "{report:#?}");
     assert!(report.is_success());
 }

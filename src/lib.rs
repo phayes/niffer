@@ -156,8 +156,8 @@
 //! 3. Use a device with `wgpu::Features::SUBGROUP` enabled. [`Runner::new`]
 //!    enables this feature when the GPU supports it.
 //!
-//! For suites, set [`Mode::enable_subgroups`]. [`Suite::run`] skips that mode
-//! on devices without subgroup support.
+//! For suites, set [`Mode::enable_subgroups`]. On a device without subgroup
+//! support enabled, all tests in that mode are skipped, even at required sizes.
 //!
 //! ## Pipeline overrides
 //!
@@ -267,8 +267,8 @@
 //! };
 //! let plan = compile(&input, &CompileOptions::default())?;
 //! // Select a GPU and run the compiled tests, waiting for their results.
-//! let report = pollster::block_on(Runner::new())?.run(&plan)?;
-//! // Execution can succeed even when a test returns an unexpected value.
+//! let report = pollster::block_on(Runner::new())?.run(&plan);
+//! // Execution errors are recorded in the report alongside test failures.
 //! assert!(report.is_success(), "{report:#?}");
 //! # Ok(())
 //! # }
@@ -285,29 +285,46 @@
 //! imports with a WESL router. With the `config` feature, `config::Project`
 //! loads the same project settings as the CLI.
 //!
-//! Use [`Suite`] to check and run several modes and workgroup sizes. Every
-//! input module must contain a test in at least one mode. When calling
+//! Use [`Suite::compile`] to prepare tests for several modes (combinations of
+//! feature flags) and workgroup sizes, then [`CompiledSuite::run`] to execute
+//! them on a GPU. Every input module must contain a test in at least one mode.
+//! When calling
 //! [`compile()`] directly, each module must contain a test unless
 //! [`CompileOptions::allow_modules_without_tests`] is enabled.
 //!
 //! # Reading results
 //!
-//! Check both whether execution completed and whether assertions passed:
+//! [`Runner::run`] returns a report with one [`TestOutcome`] for every planned
+//! test/configuration pair, in plan order. Each outcome's
+//! [`Status`] says what happened:
 //!
-//! - **Assertion failure:** an unexpected value appears in
-//!   [`TestOutcome::failures`]. Later tests continue to run. Call
-//!   [`TestReport::is_success`] or [`SuiteReport::is_success`] to check the report.
-//! - **Compilation error:** [`CompileError`] means the plan could not be built.
-//! - **Execution error:** [`RunError`] means GPU setup or execution failed.
-//!   [`RunError::completed`] contains the results recorded before the error.
+//! - **[`Status::Passed`]:** the test ran and every value matched.
+//! - **[`Status::Failed`]:** the test ran and returned an unexpected value.
+//! - **[`Status::Errored`]:** setup, execution, or reading results failed.
+//!   Other tests are still attempted; a shared GPU error can affect several tests.
+//! - **[`Status::Skipped`]:** the test was not run; the [`SkipReason`] says why.
+//!
+//! Call [`TestReport::is_success`] or [`SuiteReport::is_success`] to check
+//! that nothing failed or errored. Skipped tests do not count against success.
+//!
+//! Errors that prevent tests from running are returned separately from reports.
+//! [`compile()`] returns a [`CompileError`] for invalid inputs or settings, or a
+//! list of failing test modules, each with the first problem found while compiling
+//! it or its imports. The displayed text groups identical problems and names all
+//! affected test modules; the list still contains a separate entry for each module.
+//! [`Suite::compile`] returns a [`SuiteError`]; compilation failures include
+//! every failing mode (a combination of feature flags). Identical messages,
+//! including their affected module names, are also grouped across modes.
+//! [`Runner::new`] returns a [`DeviceError`] if it cannot open a GPU.
 //!
 //! Each [`Failure`] identifies the lane, component, and expected and actual
 //! values. Indices start at zero; arrays report the element index, and matrices
 //! report column and row indices.
 //! Counts refer to test/configuration pairs, not individual lanes.
 //!
-//! A successful report can be empty. Review which tests ran, check suite skips,
-//! and account for tests removed with [`TestPlan::retain`] separately from passes.
+//! A successful report can be empty or fully skipped. Review which tests ran
+//! and why others were skipped. Tests removed with [`TestPlan::retain`] do not
+//! appear in the report at all.
 
 mod compile;
 #[cfg(feature = "config")]
@@ -326,11 +343,10 @@ pub use discover::TestFiles;
 pub use export::write_wgsl;
 pub use filter::Filter;
 pub use gpu::Runner;
-pub use report::{Component, Failure, ScalarValue, TestOutcome, TestReport, Value, ValueShape};
-pub use suite::{
-    CheckReport, Mode, ModeOutcome, ModeReport, OmittedTest, SizeOverride, Suite, SuiteError,
-    SuiteReport,
+pub use report::{
+    Component, Failure, ScalarValue, SkipReason, Status, TestOutcome, TestReport, Value, ValueShape,
 };
+pub use suite::{CompiledSuite, Mode, ModeReport, SizeOverride, Suite, SuiteError, SuiteReport};
 pub use text::{write_report, write_test_report};
 /// The WESL compiler used by niffer. Use this re-export for resolver and module
 /// path types compatible with [`TestInput`].
@@ -369,16 +385,22 @@ pub struct Configuration {
     /// Values must be finite. Keys absent from the shader are ignored. Set
     /// size-dependent overrides here; changing `workgroup_size` does not set them.
     pub constants: BTreeMap<String, f64>,
+    /// Whether exceeding a resource limit checked before execution counts as
+    /// an error. If `true`, the test reports [`Status::Errored`]; if `false`,
+    /// it reports [`Status::Skipped`]. Missing subgroup support always skips
+    /// the test. Other GPU errors are reported for either setting.
+    pub required: bool,
 }
 
 impl Configuration {
-    /// Creates settings with the given label and lane count and no overrides.
-    /// Validation happens when [`compile()`] is called.
+    /// Creates a configuration with `required` set to `true` and no shader
+    /// overrides, using the given label and lane count. [`compile()`] validates it.
     pub fn new(name: impl Into<String>, workgroup_size: u32) -> Self {
         Self {
             name: name.into(),
             workgroup_size,
             constants: BTreeMap::new(),
+            required: true,
         }
     }
 }
@@ -448,6 +470,7 @@ pub struct PlannedTest {
     id: TestId,
     source_range: std::ops::Range<usize>,
     workgroup_size: u32,
+    required: bool,
     workgroup_storage_bytes: u64,
     enable_subgroups: bool,
     expected: Value,
@@ -487,6 +510,11 @@ impl PlannedTest {
     /// Returns how many GPU lanes execute this test.
     pub fn workgroup_size(&self) -> u32 {
         self.workgroup_size
+    }
+    /// Returns whether exceeding a checked GPU resource limit is an error; see
+    /// [`Configuration::required`].
+    pub fn is_required(&self) -> bool {
+        self.required
     }
     /// Returns the largest shared workgroup memory requirement across this
     /// test and its setup dispatches, after applying override values.
@@ -535,7 +563,8 @@ pub struct TestPlan {
 
 impl TestPlan {
     /// Keeps tests for which `predicate` returns true, preserving their order.
-    /// Track removed tests separately so they are not mistaken for passes.
+    /// Removed tests get no outcome when the plan runs. To report them as
+    /// skipped instead, keep them and use [`Runner::run_selected`].
     pub fn retain(&mut self, predicate: impl FnMut(&PlannedTest) -> bool) {
         self.tests.retain(predicate);
     }
@@ -554,46 +583,90 @@ impl TestPlan {
     }
 }
 
-/// An error in the inputs, settings, or shader that prevented compilation.
-#[derive(Debug)]
-pub struct CompileError {
-    /// Module associated with the error, or `None` for an input or settings error.
-    pub module: Option<String>,
-    /// Explanation of why compilation failed.
+/// A compilation failure identifying the test module and the problem found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleError {
+    /// Path of the test module, for example `package::arithmetic`.
+    pub module: String,
+    /// The first problem found while compiling the module or its imports.
     pub diagnostic: String,
+}
+
+impl fmt::Display for ModuleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "in test module {}: {}", self.module, self.diagnostic)
+    }
+}
+
+/// Why [`compile()`] could not produce a test plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompileError {
+    /// The inputs or settings are invalid, so no module was compiled.
+    Invalid(String),
+    /// A separate entry for every test module that failed to compile, in input
+    /// order, with the first problem found in the module or its imports.
+    /// The displayed text groups identical problems and names all affected
+    /// test modules, for example `in test modules a, b: ...`.
+    Modules(Vec<ModuleError>),
+}
+
+impl CompileError {
+    // Return the invalid-input message unchanged, or group identical module
+    // problems into messages that name all affected test modules.
+    pub(crate) fn messages(&self) -> Vec<String> {
+        match self {
+            Self::Invalid(message) => vec![message.clone()],
+            Self::Modules(errors) => grouped_messages(
+                errors
+                    .iter()
+                    .map(|error| (error.module.as_str(), error.diagnostic.clone())),
+                "in test module",
+                "in test modules",
+            ),
+        }
+    }
+}
+
+// Group identical messages and prefix each with its module or mode names,
+// using the singular prefix for one name and the plural prefix for several.
+// For example: `in test modules a, b: message`. Keep first-appearance order.
+pub(crate) fn grouped_messages<'a>(
+    pairs: impl IntoIterator<Item = (&'a str, String)>,
+    singular: &str,
+    plural: &str,
+) -> Vec<String> {
+    let mut groups: Vec<(String, Vec<&str>)> = Vec::new();
+    for (label, message) in pairs {
+        match groups.iter_mut().find(|(seen, _)| *seen == message) {
+            Some((_, labels)) => labels.push(label),
+            None => groups.push((message, vec![label])),
+        }
+    }
+    groups
+        .iter()
+        .map(|(message, labels)| {
+            let noun = if labels.len() == 1 { singular } else { plural };
+            format!("{noun} {}: {message}", labels.join(", "))
+        })
+        .collect()
 }
 
 impl fmt::Display for CompileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(module) = &self.module {
-            write!(f, "in test module {module}: ")?;
-        }
-        f.write_str(&self.diagnostic)
+        f.write_str(&self.messages().join("\n"))
     }
 }
 impl std::error::Error for CompileError {}
 
-/// An error that prevented GPU setup or stopped test execution.
-/// Results from tests that finished are available in [`Self::completed`].
+/// An error that prevented [`Runner::new`] from opening a GPU device.
 #[derive(Debug)]
-pub struct RunError {
-    /// Test interrupted by the error, or `None` for a GPU setup error.
-    pub test: Option<TestId>,
-    /// Results recorded before execution stopped. Excludes the interrupted test.
-    pub completed: TestReport,
-    /// Explanation of the GPU setup or execution error.
+pub struct DeviceError {
+    /// Explanation of why no device could be opened.
     pub diagnostic: String,
 }
-impl fmt::Display for RunError {
+impl fmt::Display for DeviceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(test) = &self.test {
-            write!(
-                f,
-                "{}::{} [{}]: ",
-                test.module, test.function, test.configuration
-            )?;
-        }
         f.write_str(&self.diagnostic)
     }
 }
-impl std::error::Error for RunError {}
+impl std::error::Error for DeviceError {}

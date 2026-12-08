@@ -1,4 +1,7 @@
-use super::{PlannedTest, RunError, Step, TestBuffer, TestOutcome, TestPlan, TestReport};
+use super::{
+    DeviceError, PlannedTest, SkipReason, Status, Step, TestBuffer, TestOutcome, TestPlan,
+    TestReport,
+};
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -68,12 +71,10 @@ impl Runner {
     ///
     /// # Errors
     ///
-    /// Returns [`RunError`] if no suitable adapter is available or the device
-    /// cannot be opened.
-    pub async fn new() -> std::result::Result<Self, RunError> {
-        Self::open().await.map_err(|e| RunError {
-            test: None,
-            completed: TestReport::default(),
+    /// Returns [`DeviceError`] if no suitable adapter is available or the
+    /// device cannot be opened.
+    pub async fn new() -> std::result::Result<Self, DeviceError> {
+        Self::open().await.map_err(|e| DeviceError {
             diagnostic: format!("{e:#}"),
         })
     }
@@ -104,44 +105,69 @@ impl Runner {
         })
     }
 
-    /// Runs the tests in `plan` and returns their values and assertion failures.
+    /// Attempts every test in `plan` and returns one outcome per test, in plan order.
+    /// Execution errors are recorded in the report rather than returned separately.
     ///
-    /// A value that differs from its expectation is an assertion failure, not
-    /// an `Err`. Use [`TestReport::is_success`] to check whether all tests passed.
+    /// Each [`TestOutcome::status`] says what happened to that test:
+    ///
+    /// - [`Status::Passed`] or [`Status::Failed`]: the test ran. A value that
+    ///   differs from its expectation is a failure.
+    /// - [`Status::Errored`]: setup, execution, or reading results failed.
+    ///   This includes required configurations that exceed checked device
+    ///   limits. Other tests are still attempted. Errors in shared GPU work
+    ///   are reported on each affected test; filtered tests remain skipped.
+    /// - [`Status::Skipped`]: the test was not run. This happens when the
+    ///   device does not have subgroup support enabled for the test, or when
+    ///   an optional configuration exceeds a resource limit checked before execution.
+    ///
+    /// Use [`TestReport::is_success`] to check that nothing failed or errored.
     /// Each test gets fresh storage buffers shared with its ordered setup steps.
     /// Private and workgroup state start fresh for each dispatch.
     ///
     /// This call blocks until execution finishes. Use a worker thread if your
     /// application needs to remain responsive.
     ///
-    /// # Errors and partial results
-    ///
-    /// Returns [`RunError`] if execution cannot finish. Results follow plan
-    /// order, and [`RunError::completed`] contains only results before the
-    /// first error in that order. An absent result does not guarantee that
-    /// the test was never executed.
-    ///
     /// # Example
     ///
-    /// Print each mismatch and return whether all tests passed:
+    /// Print each mismatch and error, and return whether no test failed or errored:
     ///
     /// ```no_run
-    /// use niffer::{Runner, RunError, TestPlan};
+    /// use niffer::{Runner, Status, TestPlan};
     ///
-    /// fn check(runner: &Runner, plan: &TestPlan) -> Result<bool, RunError> {
-    ///     // Return early if execution fails; otherwise inspect test failures.
-    ///     let report = runner.run(plan)?;
+    /// fn check(runner: &Runner, plan: &TestPlan) -> bool {
+    ///     let report = runner.run(plan);
     ///     for outcome in &report.outcomes {
-    ///         for failure in &outcome.failures {
-    ///             eprintln!("{:?}, lane {}, {:?}: expected {}, received {}",
-    ///                 outcome.id, failure.lane, failure.component,
-    ///                 failure.expected, failure.actual);
+    ///         match &outcome.status {
+    ///             Status::Failed { failures, .. } => {
+    ///                 for failure in failures {
+    ///                     eprintln!("{:?}, lane {}, {:?}: expected {}, received {}",
+    ///                         outcome.id, failure.lane, failure.component,
+    ///                         failure.expected, failure.actual);
+    ///                 }
+    ///             }
+    ///             Status::Errored { diagnostic } => {
+    ///                 eprintln!("{:?}: {diagnostic}", outcome.id);
+    ///             }
+    ///             Status::Passed { .. } | Status::Skipped(_) => {}
     ///         }
     ///     }
-    ///     Ok(report.is_success())
+    ///     report.is_success()
     /// }
     /// ```
-    pub fn run(&self, plan: &TestPlan) -> std::result::Result<TestReport, RunError> {
+    pub fn run(&self, plan: &TestPlan) -> TestReport {
+        self.run_selected(plan, |_| true)
+    }
+
+    /// Runs the tests in `plan` for which `select` returns true. The report
+    /// still has one outcome per test in plan order; tests left out have the
+    /// status [`Status::Skipped`] with [`SkipReason::Filtered`].
+    ///
+    /// See [`Self::run`] for the other statuses.
+    pub fn run_selected(
+        &self,
+        plan: &TestPlan,
+        select: impl Fn(&PlannedTest) -> bool + Sync,
+    ) -> TestReport {
         // Group adjacent tests that share shader source so each batch can reuse
         // a shader module. Override values apply per pipeline, so tests with
         // different values still share a batch. Run batches in parallel.
@@ -149,47 +175,43 @@ impl Runner {
             .tests()
             .chunk_by(|a, b| Arc::ptr_eq(&a.wgsl, &b.wgsl))
             .collect();
-        let results: Vec<_> = batches
+        let outcomes: Vec<_> = batches
             .into_par_iter()
-            .map(|batch| pollster::block_on(self.run_batch(batch)))
+            .map(|batch| self.run_batch(batch, &select))
             .collect();
-
-        // Return results before the first error in plan order, even if later
-        // batches have already finished.
-        let mut report = TestReport::default();
-        for (outcomes, stop) in results {
-            report.outcomes.extend(outcomes);
-            if let Some((test, error)) = stop {
-                return Err(RunError {
-                    test: Some(test.id().clone()),
-                    completed: report,
-                    diagnostic: format!("{error:#}"),
-                });
-            }
+        TestReport {
+            outcomes: outcomes.into_iter().flatten().collect(),
         }
-        Ok(report)
     }
 
-    // Run a batch whose tests share shader source.
-    // Return outcomes in batch order, stopping before the first error. Also
-    // return the affected test and its error, if any.
-    async fn run_batch<'a>(
+    // Run the selected tests of a batch whose tests share shader source.
+    // Return one outcome per test, in batch order.
+    fn run_batch(
         &self,
-        batch: &'a [PlannedTest],
-    ) -> (Vec<TestOutcome>, Option<(&'a PlannedTest, anyhow::Error)>) {
-        // Check device support and run only tests before the first limit error.
-        let mut stop = None;
-        let mut runnable = batch.len();
-        for (index, test) in batch.iter().enumerate() {
-            if let Err(error) = self.check_limits(test) {
-                stop = Some((index, error));
-                runnable = index;
-                break;
-            }
-        }
-        let dispatches: Vec<_> = batch[..runnable]
+        batch: &[PlannedTest],
+        select: &(impl Fn(&PlannedTest) -> bool + Sync),
+    ) -> Vec<TestOutcome> {
+        // Assign outcomes to excluded tests and tests that fail the initial
+        // feature or resource checks before preparing GPU work.
+        let limits = self.device.limits();
+        let subgroups = self.supports_subgroups();
+        let settled: Vec<Option<Status>> = batch
             .iter()
-            .map(|test| Dispatch {
+            .map(|test| {
+                if select(test) {
+                    preflight(test, &limits, subgroups)
+                } else {
+                    Some(Status::Skipped(SkipReason::Filtered))
+                }
+            })
+            .collect();
+
+        // Run the rest together. No shader is created when none remain.
+        let dispatches: Vec<_> = batch
+            .iter()
+            .zip(&settled)
+            .filter(|(_, status)| status.is_none())
+            .map(|(test, _)| Dispatch {
                 entry_point: test.entry_point(),
                 constants: test.constants(),
                 workgroup_size: test.workgroup_size(),
@@ -199,25 +221,28 @@ impl Runner {
                 bindings: &test.bindings,
             })
             .collect();
-
-        // These tests precede any limit error, so an execution error here
-        // becomes the first error in the batch.
-        let mut slots = Vec::new();
-        if let Some(first) = batch.first()
-            && !dispatches.is_empty()
-        {
-            let (results, error) = self.execute(first.wgsl(), &dispatches).await;
-            slots = results;
-            if error.is_some() {
-                stop = error;
+        let mut results = match batch.first() {
+            Some(first) if !dispatches.is_empty() => {
+                pollster::block_on(self.execute(first.wgsl(), &dispatches))
             }
+            _ => Vec::new(),
         }
-        let outcomes = batch
+        .into_iter();
+
+        // Restore batch order, combining the initial checks with GPU results.
+        batch
             .iter()
-            .zip(&slots)
-            .map(|(test, slots)| super::report::evaluate(test, slots))
-            .collect();
-        (outcomes, stop.map(|(index, error)| (&batch[index], error)))
+            .zip(settled)
+            .map(|(test, status)| {
+                let status = status.unwrap_or_else(|| {
+                    match results.next().expect("one result per dispatched test") {
+                        Ok(slots) => super::report::evaluate(test, &slots),
+                        Err(diagnostic) => Status::Errored { diagnostic },
+                    }
+                });
+                super::report::outcome(test, status)
+            })
+            .collect()
     }
 
     // Run each entry point in `dispatches` as one workgroup, using `wgsl`
@@ -225,14 +250,11 @@ impl Runner {
     // dispatch has a separate, initially zeroed result buffer and its own
     // freshly filled storage buffers.
     //
-    // Submit only dispatches before the first preparation error. Return their
-    // result words in order, plus the failing dispatch's index and error.
-    // A shader or submission failure returns no results and error index 0.
-    async fn execute(
-        &self,
-        wgsl: &str,
-        dispatches: &[Dispatch<'_>],
-    ) -> (Vec<Vec<u32>>, Option<(usize, anyhow::Error)>) {
+    // Return one entry per dispatch, in order: its result words, or a setup,
+    // execution, or readback error. A preparation failure does not stop the
+    // others. A shader or submission failure is reported on every dispatch
+    // it affected.
+    async fn execute(&self, wgsl: &str, dispatches: &[Dispatch<'_>]) -> Vec<DispatchResult> {
         // Create one shader module shared by all dispatches.
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = self
@@ -242,34 +264,32 @@ impl Runner {
                 source: wgpu::ShaderSource::Wgsl(wgsl.into()),
             });
         if let Some(error) = scope.pop().await {
-            return (
-                Vec::new(),
-                Some((0, anyhow::anyhow!("GPU rejected the test harness: {error}"))),
-            );
+            let diagnostic = format!("GPU rejected the test harness: {error}");
+            return dispatches.iter().map(|_| Err(diagnostic.clone())).collect();
         }
 
-        // Prepare dispatches in parallel. Submit only those before the first
-        // preparation error, preserving their input order.
+        // Prepare dispatches in parallel, then submit those that are ready.
         let attempts: Vec<_> = dispatches
             .par_iter()
             .map(|dispatch| pollster::block_on(self.prepare(&module, dispatch)))
             .collect();
-        let mut prepared = Vec::new();
-        let mut stop = None;
-        for (index, attempt) in attempts.into_iter().enumerate() {
-            match attempt {
-                Ok(ready) => prepared.push(ready),
-                Err(error) => {
-                    stop = Some((index, error));
-                    break;
-                }
-            }
-        }
+        let prepared: Vec<_> = attempts.iter().flatten().collect();
+        let mut submitted = self
+            .submit(&prepared)
+            .await
+            .map(Vec::into_iter)
+            .map_err(|error| format!("{error:#}"));
 
-        match self.submit(&prepared).await {
-            Ok(results) => (results, stop),
-            Err(error) => (Vec::new(), Some((0, error))),
-        }
+        // Pair each dispatch with its own preparation error, or with the
+        // outcome of the shared submission.
+        attempts
+            .iter()
+            .map(|attempt| match (attempt, &mut submitted) {
+                (Err(error), _) => Err(format!("{error:#}")),
+                (Ok(_), Err(diagnostic)) => Err(diagnostic.clone()),
+                (Ok(_), Ok(words)) => Ok(words.next().expect("one result per submitted dispatch")),
+            })
+            .collect()
     }
 
     // Create the GPU resources for one dispatch of `module`, applying the
@@ -462,7 +482,7 @@ impl Runner {
     // wait for the results. Return each dispatch's result words in input
     // order, or an error if the device rejects the commands, or waiting for
     // the GPU or reading a buffer fails. Empty input returns no results.
-    async fn submit(&self, prepared: &[Prepared]) -> Result<Vec<Vec<u32>>> {
+    async fn submit(&self, prepared: &[&Prepared]) -> Result<Vec<Vec<u32>>> {
         if prepared.is_empty() {
             return Ok(Vec::new());
         }
@@ -530,6 +550,9 @@ impl Runner {
     }
 }
 
+// One dispatch's result words, or a setup, execution, or result-reading error.
+type DispatchResult = std::result::Result<Vec<u32>, String>;
+
 // Describes one shader entry point to run as a single workgroup.
 struct Dispatch<'a> {
     // Name of the compute function to run in the supplied shader.
@@ -569,6 +592,24 @@ fn compute_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
         max_storage_buffer_binding_size: adapter.max_storage_buffer_binding_size,
         ..Default::default()
     }
+}
+
+// Checks subgroup support and known resource requirements before GPU setup.
+// Returns None to attempt execution; later GPU validation can still fail.
+// Missing subgroups always skip the test. Exceeded limits skip optional
+// configurations and error on required configurations.
+fn preflight(test: &PlannedTest, limits: &wgpu::Limits, subgroups: bool) -> Option<Status> {
+    if test.enable_subgroups && !subgroups {
+        return Some(Status::Skipped(SkipReason::MissingFeature(
+            "SUBGROUP".into(),
+        )));
+    }
+    let diagnostic = format!("{:#}", check_test_limits(test, limits).err()?);
+    Some(if test.is_required() {
+        Status::Errored { diagnostic }
+    } else {
+        Status::Skipped(SkipReason::DeviceLimit { diagnostic })
+    })
 }
 
 fn check_test_limits(test: &PlannedTest, limits: &wgpu::Limits) -> Result<()> {
@@ -696,6 +737,50 @@ mod tests {
                 .to_string()
                 .contains("workgroup size")
         );
+    }
+
+    #[test]
+    fn unsupported_tests_are_skipped_when_optional_and_errors_when_required() {
+        let mut test = resource_test();
+        let enough = wgpu::Limits {
+            max_compute_invocations_per_workgroup: 257,
+            max_compute_workgroup_size_x: 257,
+            max_compute_workgroup_storage_size: 2080,
+            ..Default::default()
+        };
+        let short = wgpu::Limits {
+            max_compute_workgroup_storage_size: 2079,
+            ..enough.clone()
+        };
+        assert_eq!(preflight(&test, &enough, false), None);
+
+        // Exceeding the workgroup memory limit is an error when required.
+        assert!(test.is_required());
+        let Some(Status::Errored { diagnostic }) = preflight(&test, &short, false) else {
+            panic!("a required test over a limit must be an error");
+        };
+        assert!(diagnostic.contains("workgroup storage"), "{diagnostic}");
+
+        // The same test at an optional configuration is skipped, with the reason.
+        test.required = false;
+        assert_eq!(preflight(&test, &enough, false), None);
+        assert_eq!(
+            preflight(&test, &short, false),
+            Some(Status::Skipped(SkipReason::DeviceLimit { diagnostic }))
+        );
+
+        // Missing subgroup support skips the test whether or not it is required.
+        test.enable_subgroups = true;
+        assert_eq!(preflight(&test, &enough, true), None);
+        for required in [true, false] {
+            test.required = required;
+            assert_eq!(
+                preflight(&test, &enough, false),
+                Some(Status::Skipped(SkipReason::MissingFeature(
+                    "SUBGROUP".into()
+                )))
+            );
+        }
     }
 
     #[test]
@@ -830,9 +915,11 @@ mod tests {
                     setup: &[],
                     bindings: &[],
                 };
-                let (results, error) = runner.execute(wgsl, &[dispatch]).await;
-                assert!(error.is_none(), "{:?}", error.map(|(_, e)| e));
-                assert_eq!(results, vec![vec![size * (size - 1) / 2; size as usize]]);
+                let results = runner.execute(wgsl, &[dispatch]).await;
+                assert_eq!(
+                    results,
+                    vec![Ok(vec![size * (size - 1) / 2; size as usize])]
+                );
             }
         });
     }
