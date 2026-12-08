@@ -13,7 +13,11 @@ path = "src/bin/niffer/main.rs"
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
-naga = { version = "31.0.1", features = ["wgsl-in"] }
+# naga and wgpu come from the draft Naga inline pass (gfx-rs/wgpu#10355), which
+# adds WGSL's `unrestricted_pointer_parameters`. Both are pinned to the same
+# commit of our fork so only one copy of naga is built; projects that use niffer
+# alongside their own wgpu should depend on this same commit.
+naga ={ git = "https://github.com/phayes/wgpu", rev = "644baca7df94cbb4f20115c440abb5247a1f211b", features = ["wgsl-in"] }
 pollster = "1.0"
 rayon = "1.12.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -22,7 +26,7 @@ thiserror = "2.0"
 toml = "1.1"
 walkdir = "2.5"
 wesl = "=0.6.0"
-wgpu = "31.0.1"
+wgpu = { git = "https://github.com/phayes/wgpu", rev = "644baca7df94cbb4f20115c440abb5247a1f211b" }
 
 [dev-dependencies]
 tempfile = "3.27"
