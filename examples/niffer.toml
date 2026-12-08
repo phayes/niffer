@@ -1,0 +1,24 @@
+# Import shader functions with the prefix `examples::`.
+[library]
+name = "examples"
+
+# Find *.test.wesl files alongside the shader library.
+[tests]
+dirs = ["shaders"]
+
+# Run lane tests at each required size; try optional sizes when the GPU supports them.
+[workgroups]
+sizes = [1, 4, 32]
+optional_sizes = [64, 256]
+# Keep this shader constant equal to the number of lanes in each run.
+size_overrides = ["examples::context::WORKGROUP_SIZE"]
+
+# Modes select which @if branches of the shaders and tests to compile.
+[[modes]]
+name = "precise"
+features = { fast_math = false }
+
+# Run the tests again with the fast_math branch enabled.
+[[modes]]
+name = "fast"
+features = { fast_math = true }

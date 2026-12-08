@@ -1,0 +1,39 @@
+[package]
+name = "niffer"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Compile and run WESL shader tests on the GPU"
+publish = false
+
+[[bin]]
+name = "niffer"
+path = "src/bin/niffer/main.rs"
+required-features = ["cli"]
+
+[features]
+default = []
+# Loads a project's wesl.toml and niffer.toml into a test suite.
+config = ["dep:serde", "dep:serde_json", "dep:toml"]
+# The `niffer` command-line tool.
+cli = ["config", "dep:clap"]
+
+[dependencies]
+anyhow = "1.0"
+# naga and wgpu come from the draft Naga inline pass (gfx-rs/wgpu#10355), which
+# adds WGSL's `unrestricted_pointer_parameters`. Both are pinned to the same
+# commit of the fork that Nibe uses, so only one copy of naga is built.
+pollster = "1.0"
+naga = { git = "https://github.com/phayes/wgpu", rev = "2227b0f3898bc606d07ef5c5614961d49741beba", features = ["wgsl-in"] }
+rayon = "1.12.0"
+walkdir = "2.5"
+wesl = "=0.6.0"
+wgpu = { git = "https://github.com/phayes/wgpu", rev = "2227b0f3898bc606d07ef5c5614961d49741beba" }
+
+clap = { version = "4.6", features = ["derive"], optional = true }
+serde = { version = "1.0", features = ["derive"], optional = true }
+serde_json = { version = "1.0", optional = true }
+toml = { version = "1.1", optional = true }
+
+[dev-dependencies]
+tempfile = "3.27"
