@@ -252,8 +252,19 @@ See the [Examples](https://github.com/phayes/niffer/tree/master/examples) direct
 
 niffer also comes with a rust API for using niffer within your own rust projects. 
 
+Compiling tests needs no GPU. Choose the parts you need with Cargo features:
+
+| Feature | Default | Adds |
+| --- | --- | --- |
+| `gpu` | yes | Running tests on a GPU (`Runner`, `CompiledSuite::run`, `write_report`) |
+| `files` | no | Discovering test files on disk (`TestFiles`) |
+| `config` | no | Loading `wesl.toml` and `niffer.toml` (`config::Project`); enables `files` |
+| `cli` | no | The `niffer` command; enables `config` and `gpu` |
+
+To compile tests without building the GPU stack, disable default features.
+
 Until niffer is released to crates.io, you can access these docs with:
 
 ```bash
-cargo doc --open
+cargo doc --all-features --open
 ```

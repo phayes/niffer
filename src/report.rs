@@ -1,4 +1,6 @@
-use super::{PlannedTest, TestId};
+#[cfg(feature = "gpu")]
+use crate::PlannedTest;
+use crate::TestId;
 use std::fmt;
 
 /// One scalar in a shader result or expectation.
@@ -183,7 +185,7 @@ impl TestOutcome {
 ///
 /// A function tested with several configurations has a separate outcome for
 /// each. Counts refer to these outcomes, not individual lanes or components.
-/// See [`super::Runner::run`] for an example of handling failures.
+/// See [`crate::Runner::run`] for an example of handling failures.
 #[derive(Clone, Debug, Default)]
 pub struct TestReport {
     /// Outcomes in plan order.
@@ -221,7 +223,8 @@ impl TestReport {
 }
 
 /// Pairs `status` with the identity and expectation of `test`.
-pub(super) fn outcome(test: &PlannedTest, status: Status) -> TestOutcome {
+#[cfg(feature = "gpu")]
+pub(crate) fn outcome(test: &PlannedTest, status: Status) -> TestOutcome {
     TestOutcome {
         id: test.id.clone(),
         expected: test.expected.clone(),
@@ -231,7 +234,8 @@ pub(super) fn outcome(test: &PlannedTest, status: Status) -> TestOutcome {
 
 /// Compares GPU result words with the test expectation, preserving every mismatch.
 /// Panics if the readback length does not match the planned result size.
-pub(super) fn evaluate(test: &PlannedTest, slots: &[u32]) -> Status {
+#[cfg(feature = "gpu")]
+pub(crate) fn evaluate(test: &PlannedTest, slots: &[u32]) -> Status {
     assert_eq!(
         slots.len(),
         test.slots(),
@@ -282,10 +286,10 @@ pub(super) fn evaluate(test: &PlannedTest, slots: &[u32]) -> Status {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gpu"))]
 mod tests {
-    use super::super::{CompileOptions, TestInput, compile};
     use super::*;
+    use crate::{CompileOptions, TestInput, compile};
     use wesl::resolver::VirtualResolver;
 
     #[test]

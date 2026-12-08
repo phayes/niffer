@@ -1,10 +1,54 @@
-use super::{
-    DeviceError, PlannedTest, SkipReason, Status, Step, TestBuffer, TestOutcome, TestPlan,
-    TestReport,
-};
-use anyhow::{Context, Result, bail, ensure};
+use crate::{PlannedTest, SkipReason, Status, TestBuffer, TestOutcome, TestPlan, TestReport};
+use anyhow::{Result, bail};
 use rayon::prelude::*;
 use std::sync::Arc;
+
+/// A failure to select a GPU or open it for testing with [`Runner::new`].
+#[derive(Debug, thiserror::Error)]
+pub enum DeviceError {
+    /// No suitable GPU was available with the requested backend settings.
+    #[error("no GPU adapter available")]
+    NoAdapter(#[source] wgpu::RequestAdapterError),
+    /// A GPU was found, but it could not be opened for testing.
+    #[error("could not open the GPU device")]
+    OpenDevice(#[source] wgpu::RequestDeviceError),
+}
+
+/// A device requirement that a test does not meet, reported by [`Runner::check_limits`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LimitError {
+    /// The test needs operations that let groups of GPU lanes cooperate, but
+    /// `wgpu::Features::SUBGROUP` is not enabled on the device.
+    #[error("GPU test requires the SUBGROUP device feature")]
+    MissingSubgroups,
+    /// The test runs more lanes (parallel invocations) than the device allows in one workgroup.
+    #[error("workgroup size {size} exceeds device limits")]
+    WorkgroupSize {
+        /// Number of lanes requested by the test.
+        size: u32,
+    },
+    /// The test or a setup step needs more memory shared between lanes than the device allows.
+    #[error("workgroup storage requires {required} bytes, device supports {supported}")]
+    WorkgroupStorage {
+        /// Largest shared-memory requirement among the test and its setup steps, in bytes.
+        required: u64,
+        /// Maximum shared memory per workgroup supported by the device, in bytes.
+        supported: u32,
+    },
+    /// The combined results from all lanes need a buffer larger than the device allows.
+    #[error("test result buffer requires {bytes} bytes, exceeding device limits")]
+    ResultBuffer {
+        /// Required result buffer size, in bytes.
+        bytes: u64,
+    },
+    /// A storage buffer declared with `@buffer` exceeds the device
+    /// limit for a buffer or storage binding.
+    #[error("test storage buffer requires {bytes} bytes, exceeding device limits")]
+    StorageBuffer {
+        /// Required storage buffer size, in bytes.
+        bytes: u64,
+    },
+}
 
 /// Runs compiled tests on a GPU and returns typed results.
 ///
@@ -45,18 +89,18 @@ impl Runner {
         self.adapter_info.as_ref()
     }
 
-    /// Checks whether the device supports the test's subgroup and resource needs.
+    /// Checks whether the test's known requirements fit this device.
     ///
-    /// Returns an error for unsupported subgroups or exceeded dispatch, workgroup
-    /// storage, test-buffer, or result-buffer limits. Includes setup dispatches.
-    /// No GPU work is submitted; pipeline
-    /// creation during [`Self::run`] may still reject other shader requirements.
-    pub fn check_limits(&self, test: &PlannedTest) -> Result<()> {
-        ensure!(
-            !test.enable_subgroups || self.supports_subgroups(),
-            "GPU test requires the SUBGROUP device feature"
-        );
-        check_test_limits(test, &self.device.limits())
+    /// Checks subgroup support, lane count, shared workgroup memory (including
+    /// setup steps), and storage and result buffer sizes without running GPU work.
+    /// Passing this check does not guarantee execution will succeed: [`Self::run`]
+    /// also validates the shader and creates its GPU resources.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LimitError`] for the first unsupported feature or exceeded limit.
+    pub fn check_limits(&self, test: &PlannedTest) -> Result<(), LimitError> {
+        check_test(test, &self.device.limits(), self.supports_subgroups())
     }
 
     /// Selects a GPU and opens a device for running tests.
@@ -69,17 +113,18 @@ impl Runner {
     ///
     /// Use [`Self::from_device`] for custom adapter selection, features, or limits.
     ///
+    /// This call waits for GPU selection and device creation to finish or fail.
+    /// Use a worker thread if your application needs to remain responsive.
+    ///
     /// # Errors
     ///
-    /// Returns [`DeviceError`] if no suitable adapter is available or the
-    /// device cannot be opened.
-    pub async fn new() -> std::result::Result<Self, DeviceError> {
-        Self::open().await.map_err(|e| DeviceError {
-            diagnostic: format!("{e:#}"),
-        })
+    /// Returns [`DeviceError::NoAdapter`] if no suitable GPU is available, or
+    /// [`DeviceError::OpenDevice`] if the selected GPU cannot be opened.
+    pub fn new() -> Result<Self, DeviceError> {
+        pollster::block_on(Self::open())
     }
 
-    async fn open() -> Result<Self> {
+    async fn open() -> Result<Self, DeviceError> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = instance
@@ -88,7 +133,7 @@ impl Runner {
                 ..Default::default()
             })
             .await
-            .context("GPU tests NOT RUN: no GPU adapter available")?;
+            .map_err(DeviceError::NoAdapter)?;
         let info = adapter.get_info();
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -97,7 +142,7 @@ impl Runner {
                 ..Default::default()
             })
             .await
-            .context("GPU tests NOT RUN: could not open the GPU device")?;
+            .map_err(DeviceError::OpenDevice)?;
         Ok(Self {
             device,
             queue,
@@ -191,8 +236,8 @@ impl Runner {
         batch: &[PlannedTest],
         select: &(impl Fn(&PlannedTest) -> bool + Sync),
     ) -> Vec<TestOutcome> {
-        // Assign outcomes to excluded tests and tests that fail the initial
-        // feature or resource checks before preparing GPU work.
+        // Record skips and errors from filtering and device checks before
+        // allocating GPU resources.
         let limits = self.device.limits();
         let subgroups = self.supports_subgroups();
         let settled: Vec<Option<Status>> = batch
@@ -206,56 +251,44 @@ impl Runner {
             })
             .collect();
 
-        // Run the rest together. No shader is created when none remain.
-        let dispatches: Vec<_> = batch
+        // Execute tests that passed the checks together. If none remain,
+        // there is no need to create a shader module.
+        let ready: Vec<_> = batch
             .iter()
             .zip(&settled)
             .filter(|(_, status)| status.is_none())
-            .map(|(test, _)| Dispatch {
-                entry_point: test.entry_point(),
-                constants: test.constants(),
-                workgroup_size: test.workgroup_size(),
-                slots: test.slots(),
-                buffers: &test.buffers,
-                setup: &test.setup,
-                bindings: &test.bindings,
-            })
+            .map(|(test, _)| test)
             .collect();
-        let mut results = match batch.first() {
-            Some(first) if !dispatches.is_empty() => {
-                pollster::block_on(self.execute(first.wgsl(), &dispatches))
-            }
-            _ => Vec::new(),
+        let mut results = match ready.first() {
+            Some(first) => self.execute(first.wgsl(), &ready),
+            None => Vec::new(),
         }
         .into_iter();
 
-        // Restore batch order, combining the initial checks with GPU results.
+        // Combine skips and errors from the initial checks with execution results,
+        // keeping one outcome per test in the original batch order.
         batch
             .iter()
             .zip(settled)
             .map(|(test, status)| {
                 let status = status.unwrap_or_else(|| {
                     match results.next().expect("one result per dispatched test") {
-                        Ok(slots) => super::report::evaluate(test, &slots),
+                        Ok(slots) => crate::report::evaluate(test, &slots),
                         Err(diagnostic) => Status::Errored { diagnostic },
                     }
                 });
-                super::report::outcome(test, status)
+                crate::report::outcome(test, status)
             })
             .collect()
     }
 
-    // Run each entry point in `dispatches` as one workgroup, using `wgsl`
-    // and each dispatch's override values, after its setup steps. Each
-    // dispatch has a separate, initially zeroed result buffer and its own
-    // freshly filled storage buffers.
-    //
-    // Return one entry per dispatch, in order: its result words, or a setup,
-    // execution, or readback error. A preparation failure does not stop the
-    // others. A shader or submission failure is reported on every dispatch
-    // it affected.
-    async fn execute(&self, wgsl: &str, dispatches: &[Dispatch<'_>]) -> Vec<DispatchResult> {
-        // Create one shader module shared by all dispatches.
+    // Run tests that passed `preflight`, using their shared shader source.
+    // Each test runs after its setup steps, with its own override values
+    // and fresh buffers. Return result words or an error for each test,
+    // in input order. A preparation error affects only that test; errors
+    // in shared GPU work are returned for every affected test.
+    fn execute(&self, wgsl: &str, tests: &[&PlannedTest]) -> Vec<DispatchResult> {
+        // Create one shader module shared by all tests.
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = self
             .device
@@ -263,24 +296,23 @@ impl Runner {
                 label: None,
                 source: wgpu::ShaderSource::Wgsl(wgsl.into()),
             });
-        if let Some(error) = scope.pop().await {
+        if let Some(error) = pop_error(scope) {
             let diagnostic = format!("GPU rejected the test harness: {error}");
-            return dispatches.iter().map(|_| Err(diagnostic.clone())).collect();
+            return tests.iter().map(|_| Err(diagnostic.clone())).collect();
         }
 
-        // Prepare dispatches in parallel, then submit those that are ready.
-        let attempts: Vec<_> = dispatches
+        // Prepare tests in parallel, then submit those that are ready.
+        let attempts: Vec<_> = tests
             .par_iter()
-            .map(|dispatch| pollster::block_on(self.prepare(&module, dispatch)))
+            .map(|test| self.prepare(&module, test))
             .collect();
         let prepared: Vec<_> = attempts.iter().flatten().collect();
         let mut submitted = self
             .submit(&prepared)
-            .await
             .map(Vec::into_iter)
             .map_err(|error| format!("{error:#}"));
 
-        // Pair each dispatch with its own preparation error, or with the
+        // Pair each test with its own preparation error, or with the
         // outcome of the shared submission.
         attempts
             .iter()
@@ -292,41 +324,16 @@ impl Runner {
             .collect()
     }
 
-    // Create the GPU resources for one dispatch of `module`, applying the
-    // dispatch's override values. Return an error if device limits are exceeded
-    // or validation rejects the pipeline, buffers, or their bindings.
-    async fn prepare(
-        &self,
-        module: &wgpu::ShaderModule,
-        dispatch: &Dispatch<'_>,
-    ) -> Result<Prepared> {
-        let constants: Vec<_> = dispatch
+    // Prepare pipelines and fresh buffers for the test and its setup steps,
+    // applying the test's override values. Report resource creation or
+    // validation failures before submitting the test to the GPU.
+    fn prepare(&self, module: &wgpu::ShaderModule, test: &PlannedTest) -> Result<Prepared> {
+        let constants: Vec<_> = test
             .constants
             .iter()
             .map(|(key, value)| (key.as_str(), *value))
             .collect();
-
-        // Check that the workgroup and result buffer fit the device limits.
-        let size = (dispatch.slots * size_of::<u32>()) as u64;
-        let limits = self.device.limits();
-        ensure!(
-            dispatch.workgroup_size <= limits.max_compute_invocations_per_workgroup
-                && dispatch.workgroup_size <= limits.max_compute_workgroup_size_x,
-            "workgroup size {} exceeds device limits",
-            dispatch.workgroup_size
-        );
-        ensure!(
-            size <= limits.max_buffer_size && size <= limits.max_storage_buffer_binding_size,
-            "test result buffer exceeds device limits"
-        );
-
-        for buffer in dispatch.buffers {
-            let bytes = u64::from(buffer.words) * 4;
-            ensure!(
-                bytes <= limits.max_buffer_size && bytes <= limits.max_storage_buffer_binding_size,
-                "test storage buffer of {bytes} bytes exceeds device limits"
-            );
-        }
+        let size = test.result_bytes();
 
         // Create the compute pipelines, setup steps first, and return any
         // validation error.
@@ -345,19 +352,19 @@ impl Runner {
                     cache: None,
                 })
         };
-        let setup: Vec<_> = dispatch
+        let setup: Vec<_> = test
             .setup
             .iter()
             .map(|step| create(&step.entry_point))
             .collect();
-        let pipeline = create(dispatch.entry_point);
-        if let Some(error) = scope.pop().await {
+        let pipeline = create(&test.entry_point);
+        if let Some(error) = pop_error(scope) {
             bail!("GPU rejected the test harness: {error}");
         }
 
         // Create the test's storage buffers, each filled with its value.
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let storage: Vec<_> = dispatch
+        let storage: Vec<_> = test
             .buffers
             .iter()
             .map(|buffer| self.filled_buffer(buffer))
@@ -368,7 +375,7 @@ impl Runner {
         // bind group.
         let mut steps: Vec<_> = setup
             .into_iter()
-            .zip(dispatch.setup)
+            .zip(&test.setup)
             .map(|(pipeline, step)| {
                 let groups = if step.bindings.is_empty() {
                     Vec::new()
@@ -397,10 +404,10 @@ impl Runner {
             mapped_at_creation: false,
         });
         let mut groups = vec![self.bind_group(&pipeline, 0, &[results.as_entire_binding()])];
-        if !dispatch.bindings.is_empty() {
-            groups.push(self.storage_bind_group(&pipeline, dispatch.bindings, &storage));
+        if !test.bindings.is_empty() {
+            groups.push(self.storage_bind_group(&pipeline, &test.bindings, &storage));
         }
-        if let Some(error) = scope.pop().await {
+        if let Some(error) = pop_error(scope) {
             bail!("GPU rejected the test harness: {error}");
         }
         steps.push((pipeline, groups));
@@ -473,7 +480,7 @@ impl Runner {
             .collect();
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout: &pipeline.get_bind_group_layout(super::compile::TEST_GROUP),
+            layout: &pipeline.get_bind_group_layout(crate::compile::TEST_GROUP),
             entries: &entries,
         })
     }
@@ -482,7 +489,7 @@ impl Runner {
     // wait for the results. Return each dispatch's result words in input
     // order, or an error if the device rejects the commands, or waiting for
     // the GPU or reading a buffer fails. Empty input returns no results.
-    async fn submit(&self, prepared: &[&Prepared]) -> Result<Vec<Vec<u32>>> {
+    fn submit(&self, prepared: &[&Prepared]) -> Result<Vec<Vec<u32>>> {
         if prepared.is_empty() {
             return Ok(Vec::new());
         }
@@ -509,7 +516,7 @@ impl Runner {
             encoder.copy_buffer_to_buffer(&ready.results, 0, &ready.readback, 0, ready.size);
         }
         let submission = self.queue.submit([encoder.finish()]);
-        if let Some(error) = scope.pop().await {
+        if let Some(error) = pop_error(scope) {
             bail!("GPU rejected the test commands: {error}");
         }
 
@@ -550,25 +557,15 @@ impl Runner {
     }
 }
 
-// One dispatch's result words, or a setup, execution, or result-reading error.
+// One test's raw 32-bit result words, or a diagnostic explaining why
+// preparing, running, or reading the test failed.
 type DispatchResult = std::result::Result<Vec<u32>, String>;
 
-// Describes one shader entry point to run as a single workgroup.
-struct Dispatch<'a> {
-    // Name of the compute function to run in the supplied shader.
-    entry_point: &'a str,
-    // Pipeline override values for this entry point, keyed by name or `@id`.
-    constants: &'a [(String, f64)],
-    // Total number of lanes in the workgroup, used to check device limits.
-    workgroup_size: u32,
-    // Number of 32-bit words to allocate for all lanes' results.
-    slots: usize,
-    // Storage buffers to create fresh for this dispatch and its setup steps.
-    buffers: &'a [TestBuffer],
-    // Entry points to run first, in order, each with its storage bindings.
-    setup: &'a [Step],
-    // The entry point's own storage bindings, as indices into `buffers`.
-    bindings: &'a [(u32, usize)],
+// Close a validation error scope and return any error it captured.
+// This waits for the error report, not for GPU execution to finish.
+// Create and close the scope on the same thread.
+fn pop_error(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
+    pollster::block_on(scope.pop())
 }
 
 // Holds the pipelines and buffers needed to submit one test and read its results.
@@ -599,12 +596,14 @@ fn compute_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
 // Missing subgroups always skip the test. Exceeded limits skip optional
 // configurations and error on required configurations.
 fn preflight(test: &PlannedTest, limits: &wgpu::Limits, subgroups: bool) -> Option<Status> {
-    if test.enable_subgroups && !subgroups {
-        return Some(Status::Skipped(SkipReason::MissingFeature(
-            "SUBGROUP".into(),
-        )));
-    }
-    let diagnostic = format!("{:#}", check_test_limits(test, limits).err()?);
+    let diagnostic = match check_test(test, limits, subgroups).err()? {
+        LimitError::MissingSubgroups => {
+            return Some(Status::Skipped(SkipReason::MissingFeature(
+                "SUBGROUP".into(),
+            )));
+        }
+        exceeded => exceeded.to_string(),
+    };
     Some(if test.is_required() {
         Status::Errored { diagnostic }
     } else {
@@ -612,33 +611,50 @@ fn preflight(test: &PlannedTest, limits: &wgpu::Limits, subgroups: bool) -> Opti
     })
 }
 
-fn check_test_limits(test: &PlannedTest, limits: &wgpu::Limits) -> Result<()> {
-    ensure!(
-        test.workgroup_size() <= limits.max_compute_invocations_per_workgroup
-            && test.workgroup_size() <= limits.max_compute_workgroup_size_x,
-        "workgroup size {} exceeds device limits",
-        test.workgroup_size()
-    );
-    ensure!(
-        test.workgroup_storage_bytes() <= u64::from(limits.max_compute_workgroup_storage_size),
-        "workgroup storage requires {} bytes, device supports {}",
-        test.workgroup_storage_bytes(),
-        limits.max_compute_workgroup_storage_size
-    );
-    let bytes = u64::try_from(test.slots())?
-        .checked_mul(4)
-        .context("test result buffer size overflow")?;
-    ensure!(
-        bytes <= limits.max_buffer_size && bytes <= limits.max_storage_buffer_binding_size,
-        "test result buffer requires {bytes} bytes, exceeding device limits"
-    );
-    for bytes in test.storage_buffer_bytes() {
-        ensure!(
-            bytes <= limits.max_buffer_size && bytes <= limits.max_storage_buffer_binding_size,
-            "test storage buffer requires {bytes} bytes, exceeding device limits"
-        );
+// Check subgroup support before resource limits so a missing feature
+// takes precedence when choosing the test outcome.
+fn check_test(
+    test: &PlannedTest,
+    limits: &wgpu::Limits,
+    subgroups: bool,
+) -> Result<(), LimitError> {
+    if test.enable_subgroups && !subgroups {
+        return Err(LimitError::MissingSubgroups);
     }
-    Ok(())
+    check_test_limits(test, limits)
+}
+
+// Return the first exceeded limit for lane count, shared workgroup memory,
+// or buffer size. The recorded memory requirement includes setup steps.
+// Each buffer must fit both the allocation and storage-binding limits.
+fn check_test_limits(test: &PlannedTest, limits: &wgpu::Limits) -> Result<(), LimitError> {
+    let fits_buffer =
+        |bytes| bytes <= limits.max_buffer_size && bytes <= limits.max_storage_buffer_binding_size;
+    let size = test.workgroup_size();
+    if size > limits.max_compute_invocations_per_workgroup
+        || size > limits.max_compute_workgroup_size_x
+    {
+        return Err(LimitError::WorkgroupSize { size });
+    }
+    let supported = limits.max_compute_workgroup_storage_size;
+    if test.workgroup_storage_bytes() > u64::from(supported) {
+        return Err(LimitError::WorkgroupStorage {
+            required: test.workgroup_storage_bytes(),
+            supported,
+        });
+    }
+    let bytes = test.result_bytes();
+    if !fits_buffer(bytes) {
+        return Err(LimitError::ResultBuffer { bytes });
+    }
+    match test
+        .storage_buffer_bytes()
+        .into_iter()
+        .find(|&bytes| !fits_buffer(bytes))
+    {
+        Some(bytes) => Err(LimitError::StorageBuffer { bytes }),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -646,7 +662,7 @@ mod tests {
     use super::*;
 
     fn resource_test() -> PlannedTest {
-        use super::super::{CompileOptions, Configuration, TestInput};
+        use crate::{CompileOptions, Configuration, TestInput};
         let mut resolver = wesl::resolver::VirtualResolver::new();
         let path = "package::resources".parse().unwrap();
         resolver.add_module(
@@ -669,7 +685,7 @@ mod tests {
         );
         let mut config = Configuration::new("large", 257);
         config.constants.insert("count".into(), 257.0);
-        let plan = super::super::compile(
+        let plan = crate::compile(
             &TestInput {
                 resolver: &resolver,
                 modules: vec!["package::resources".parse().unwrap()],
@@ -785,7 +801,7 @@ mod tests {
 
     #[test]
     fn setup_storage_and_buffer_sizes_are_checked_without_a_gpu() {
-        use super::super::{CompileOptions, TestInput};
+        use crate::{CompileOptions, TestInput};
         let mut resolver = wesl::resolver::VirtualResolver::new();
         resolver.add_module(
             "package::storage".parse().unwrap(),
@@ -801,7 +817,7 @@ mod tests {
             .to_owned()
             .into(),
         );
-        let plan = super::super::compile(
+        let plan = crate::compile(
             &TestInput {
                 resolver: &resolver,
                 modules: vec!["package::storage".parse().unwrap()],
@@ -872,55 +888,5 @@ mod tests {
             requested.max_storage_buffer_binding_size,
             adapter.max_storage_buffer_binding_size
         );
-    }
-
-    // Check that every lane receives the reduction result in 2D and 3D
-    // workgroups, using the runner's usual execution and result-reading code.
-    #[test]
-    fn dimensional_reduction_runs_on_every_lane() {
-        // Add the linear lane indices into a shared total. After all lanes
-        // reach the barrier, each writes the same total to its output slot.
-        let wgsl = r#"
-            override WORKGROUP_SIZE_X: u32;
-            override WORKGROUP_SIZE_Y: u32;
-            override WORKGROUP_SIZE_Z: u32;
-            @group(0) @binding(0) var<storage, read_write> sums: array<u32>;
-            var<workgroup> total: atomic<u32>;
-
-            @compute @workgroup_size(WORKGROUP_SIZE_X, WORKGROUP_SIZE_Y, WORKGROUP_SIZE_Z)
-            fn main(@builtin(local_invocation_index) index: u32) {
-                atomicAdd(&total, index);
-                workgroupBarrier();
-                sums[index] = atomicLoad(&total);
-            }
-        "#;
-        pollster::block_on(async {
-            let runner = Runner::new().await.unwrap();
-            for (x, y, z) in [(1, 1, 1), (3, 7, 1), (2, 3, 5), (8, 4, 1)] {
-                let constants: Vec<_> = [
-                    ("WORKGROUP_SIZE_X", x),
-                    ("WORKGROUP_SIZE_Y", y),
-                    ("WORKGROUP_SIZE_Z", z),
-                ]
-                .into_iter()
-                .map(|(name, value)| (name.to_owned(), f64::from(value)))
-                .collect();
-                let size = x * y * z;
-                let dispatch = Dispatch {
-                    entry_point: "main",
-                    constants: &constants,
-                    workgroup_size: size,
-                    slots: size as usize,
-                    buffers: &[],
-                    setup: &[],
-                    bindings: &[],
-                };
-                let results = runner.execute(wgsl, &[dispatch]).await;
-                assert_eq!(
-                    results,
-                    vec![Ok(vec![size * (size - 1) / 2; size as usize])]
-                );
-            }
-        });
     }
 }

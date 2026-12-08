@@ -1,4 +1,6 @@
-use crate::{Component, SkipReason, Status, SuiteReport, TestReport, ValueShape};
+#[cfg(feature = "gpu")]
+use crate::SuiteReport;
+use crate::{Component, SkipReason, Status, TestReport, ValueShape};
 use std::{collections::BTreeSet, io};
 
 /// Maximum lane indices and mismatch details shown per failing test.
@@ -17,6 +19,7 @@ const SHOWN: usize = 8;
 /// write_report(&mut out, &SuiteReport::default(), false)?;
 /// # Ok::<(), std::io::Error>(())
 /// ```
+#[cfg(feature = "gpu")]
 pub fn write_report(
     out: &mut impl io::Write,
     report: &SuiteReport,
@@ -156,7 +159,7 @@ pub fn write_test_report(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gpu"))]
 mod tests {
     use super::*;
     use crate::{Failure, ModeReport, ScalarValue, TestId, TestOutcome, Value};

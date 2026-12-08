@@ -132,15 +132,76 @@
 //! Check [`SuiteReport::is_success`](crate::SuiteReport::is_success) on the
 //! returned report for test failures and execution errors.
 
-use crate::{Mode, SizeOverride, Suite, TestFiles};
-use anyhow::{Context, Result, bail, ensure};
+use crate::{Mode, ScanError, SizeOverride, SizeOverrideError, Suite, TestFiles};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 use wesl::resolver::{FileResolver, Router};
+
+/// A failure to find, read, or interpret project settings.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// [`Project::discover`] found neither `niffer.toml` nor `wesl.toml`
+    /// in the supplied starting directory or any parent directory.
+    #[error("no {CONFIG_FILE} or {WESL_FILE} found in {} or its parent directories", .0.display())]
+    NotFound(PathBuf),
+    /// The current working directory could not be read, so a relative project
+    /// path could not be resolved. Contains the filesystem error.
+    #[error("could not resolve the current directory")]
+    CurrentDir(#[source] io::Error),
+    /// A settings file or package manifest could not be read as text.
+    #[error("could not read {}", .path.display())]
+    Read {
+        /// Path of the file that could not be read.
+        path: PathBuf,
+        /// Filesystem or text-decoding error that caused the read to fail.
+        #[source]
+        source: io::Error,
+    },
+    /// A settings file or package manifest could not be parsed. This also
+    /// includes unknown keys in `niffer.toml`, which may indicate a typo.
+    #[error("invalid {}: {message}", .path.display())]
+    Parse {
+        /// Path of the file containing invalid settings or syntax.
+        path: PathBuf,
+        /// Parser diagnostic describing the invalid content.
+        message: String,
+    },
+    /// No library import name was configured or found in a package manifest.
+    /// Set `[library] name` in `niffer.toml`, or supply a package name in
+    /// `Cargo.toml` or `package.json`.
+    #[error(
+        "no library name: set [library] name in {CONFIG_FILE}, \
+         or add a {CARGO_FILE} or {NPM_FILE} with a package name"
+    )]
+    NoLibraryName,
+    /// The supplied name in `[packages]` is already used by the project library.
+    /// Choose a different import name for the dependency.
+    #[error("package `{0}` is named twice; the library is already mounted under it")]
+    DuplicatePackage(String),
+    /// A library is named `package`, which is reserved for test modules.
+    /// Choose a different library or dependency import name.
+    #[error(
+        "no library can be named `{}`; that name refers to the test files",
+        TestFiles::ROOT
+    )]
+    ReservedPackage,
+    /// A configured library or dependency import name is not a valid WESL module path.
+    #[error("invalid package name `{name}`: {reason}")]
+    InvalidPackageName {
+        /// Configured import name that failed validation.
+        name: String,
+        /// Parser diagnostic explaining why the import name is invalid.
+        reason: String,
+    },
+    /// An entry in `size_overrides` has a missing or invalid module path.
+    /// Use a path such as `mylib::context::WORKGROUP_SIZE`.
+    #[error(transparent)]
+    SizeOverride(#[from] SizeOverrideError),
+}
 
 /// File name for niffer test settings.
 pub const CONFIG_FILE: &str = "niffer.toml";
@@ -162,7 +223,7 @@ const DEFAULT_SUFFIX: &str = ".test.wesl";
 /// ```no_run
 /// use niffer::{TestInput, config::Project};
 ///
-/// # fn main() -> anyhow::Result<()> {
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let project = Project::discover(&std::env::current_dir()?)?;
 /// let files = project.test_files()?;
 /// let modules = files.modules();
@@ -193,17 +254,14 @@ impl Project {
     /// loading the first project found.
     ///
     /// Returns an error if neither file is found or if [`Self::load`] fails.
-    pub fn discover(start: &Path) -> Result<Self> {
-        let start = std::path::absolute(start)?;
+    pub fn discover(start: &Path) -> Result<Self, ConfigError> {
+        let start = std::path::absolute(start).map_err(ConfigError::CurrentDir)?;
         for dir in start.ancestors() {
             if dir.join(CONFIG_FILE).is_file() || dir.join(WESL_FILE).is_file() {
                 return Self::load(dir);
             }
         }
-        bail!(
-            "no {CONFIG_FILE} or {WESL_FILE} found in {} or its parent directories",
-            start.display()
-        )
+        Err(ConfigError::NotFound(start))
     }
 
     /// Loads project settings from `dir`, without searching parent directories.
@@ -224,14 +282,17 @@ impl Project {
     /// Loading does not discover tests or validate the suite for compilation.
     /// Call [`Self::test_files`] to find test sources, then [`Suite::compile`]
     /// to validate the suite settings and compile the tests before execution.
-    pub fn load(dir: &Path) -> Result<Self> {
-        let dir = std::path::absolute(dir)?;
+    pub fn load(dir: &Path) -> Result<Self, ConfigError> {
+        let dir = std::path::absolute(dir).map_err(ConfigError::CurrentDir)?;
 
         // Resolve the source directory from WESL settings, or default to `shaders`.
         let wesl_file = dir.join(WESL_FILE);
         let wesl_root = if wesl_file.is_file() {
             wesl::toml_cfg::WeslToml::from_file(&wesl_file)
-                .map_err(|e| anyhow::anyhow!("{}: {e}", wesl_file.display()))?
+                .map_err(|e| ConfigError::Parse {
+                    path: wesl_file.clone(),
+                    message: e.to_string(),
+                })?
                 .package
                 .root
         } else {
@@ -242,9 +303,9 @@ impl Project {
         // Missing niffer settings leave the defaults in place.
         let config_file = dir.join(CONFIG_FILE);
         let config: ConfigFile = if config_file.is_file() {
-            let text = fs::read_to_string(&config_file)
-                .with_context(|| format!("could not read {}", config_file.display()))?;
-            toml::from_str(&text).with_context(|| format!("invalid {}", config_file.display()))?
+            parse_file(&config_file, |text| {
+                toml::from_str(text).map_err(|e| e.to_string())
+            })?
         } else {
             ConfigFile::default()
         };
@@ -252,26 +313,18 @@ impl Project {
         // Assign import names to the main library and additional source directories.
         let library = match config.library.name {
             Some(name) => name,
-            None => package_name(&dir)?.with_context(|| {
-                format!(
-                    "no library name: set [library] name in {CONFIG_FILE}, \
-                     or add a {CARGO_FILE} or {NPM_FILE} with a package name"
-                )
-            })?,
+            None => package_name(&dir)?.ok_or(ConfigError::NoLibraryName)?,
         };
         let mut packages = BTreeMap::from([(library, wesl_root.clone())]);
         for (name, path) in config.packages {
-            ensure!(
-                !packages.contains_key(&name),
-                "package `{name}` is named twice; the library is already mounted under it"
-            );
+            if packages.contains_key(&name) {
+                return Err(ConfigError::DuplicatePackage(name));
+            }
             packages.insert(name, dir.join(path));
         }
-        ensure!(
-            !packages.contains_key(TestFiles::ROOT),
-            "no library can be named `{}`; that name refers to the test files",
-            TestFiles::ROOT
-        );
+        if packages.contains_key(TestFiles::ROOT) {
+            return Err(ConfigError::ReservedPackage);
+        }
 
         // Replace only the suite settings explicitly supplied by the project.
         let mut suite = Suite::default();
@@ -285,8 +338,8 @@ impl Project {
             .workgroups
             .size_overrides
             .iter()
-            .map(|path| path.parse::<SizeOverride>().map_err(anyhow::Error::msg))
-            .collect::<Result<_>>()?;
+            .map(|path| path.parse::<SizeOverride>())
+            .collect::<Result<_, _>>()?;
         if !config.modes.is_empty() {
             suite.modes = config
                 .modes
@@ -319,12 +372,15 @@ impl Project {
     /// [`TestFiles::ROOT`] in this router.
     ///
     /// Returns an error if an import name cannot be parsed as a WESL module path.
-    pub fn router(&self) -> Result<Router> {
+    pub fn router(&self) -> Result<Router, ConfigError> {
         let mut router = Router::new();
         for (name, path) in &self.packages {
-            let prefix = name
-                .parse()
-                .map_err(|e| anyhow::anyhow!("invalid package name `{name}`: {e}"))?;
+            let prefix = name.parse::<wesl::syntax::ModulePath>().map_err(|e| {
+                ConfigError::InvalidPackageName {
+                    name: name.clone(),
+                    reason: e.to_string(),
+                }
+            })?;
             router.mount_resolver(prefix, FileResolver::new(path));
         }
         Ok(router)
@@ -332,16 +388,32 @@ impl Project {
 
     /// Discovers files using [`Self::test_dirs`] and [`Self::suffix`].
     /// See [`TestFiles::scan`] for discovery errors.
-    pub fn test_files(&self) -> Result<TestFiles> {
+    pub fn test_files(&self) -> Result<TestFiles, ScanError> {
         TestFiles::scan(&self.test_dirs, &self.suffix)
     }
+}
+
+// Read and parse a configuration file, attaching its path to any read
+// error or parser diagnostic so the caller can identify the file to fix.
+fn parse_file<T>(
+    path: &Path,
+    parse: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<T, ConfigError> {
+    let text = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_owned(),
+        source,
+    })?;
+    parse(&text).map_err(|message| ConfigError::Parse {
+        path: path.to_owned(),
+        message,
+    })
 }
 
 // Choose an import name when no [library] name was set: try Cargo.toml first,
 // then package.json if Cargo.toml is absent or has no package name.
 // Return None if neither provides a name. If a file is read, failures to read
 // or parse it are errors.
-fn package_name(dir: &Path) -> Result<Option<String>> {
+fn package_name(dir: &Path) -> Result<Option<String>, ConfigError> {
     match cargo_package_name(dir)? {
         Some(name) => Ok(Some(name)),
         None => npm_package_name(dir),
@@ -352,15 +424,14 @@ fn package_name(dir: &Path) -> Result<Option<String>> {
 // my_lib_wgsl by dropping the scope and replacing hyphens and dots with
 // underscores. Return None if package.json is absent or its name is not a
 // string. An unreadable file or malformed JSON is an error.
-fn npm_package_name(dir: &Path) -> Result<Option<String>> {
+fn npm_package_name(dir: &Path) -> Result<Option<String>, ConfigError> {
     let path = dir.join(NPM_FILE);
     if !path.is_file() {
         return Ok(None);
     }
-    let text =
-        fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))?;
-    let manifest: serde_json::Value =
-        serde_json::from_str(&text).with_context(|| format!("invalid {}", path.display()))?;
+    let manifest: serde_json::Value = parse_file(&path, |text| {
+        serde_json::from_str(text).map_err(|e| e.to_string())
+    })?;
     Ok(manifest
         .get("name")
         .and_then(serde_json::Value::as_str)
@@ -375,15 +446,14 @@ fn npm_package_name(dir: &Path) -> Result<Option<String>> {
 // Read the Cargo package name as a WESL import name, replacing hyphens
 // with underscores. A missing file or string name returns `None`; read and
 // parse errors are propagated.
-fn cargo_package_name(dir: &Path) -> Result<Option<String>> {
+fn cargo_package_name(dir: &Path) -> Result<Option<String>, ConfigError> {
     let path = dir.join(CARGO_FILE);
     if !path.is_file() {
         return Ok(None);
     }
-    let text =
-        fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))?;
-    let manifest: toml::Table =
-        toml::from_str(&text).with_context(|| format!("invalid {}", path.display()))?;
+    let manifest: toml::Table = parse_file(&path, |text| {
+        toml::from_str(text).map_err(|e| e.to_string())
+    })?;
     Ok(manifest
         .get("package")
         .and_then(|package| package.get("name"))
@@ -441,7 +511,7 @@ struct ModeSection {
 mod tests {
     use super::*;
 
-    fn project(files: &[(&str, &str)]) -> (tempfile::TempDir, Result<Project>) {
+    fn project(files: &[(&str, &str)]) -> (tempfile::TempDir, Result<Project, ConfigError>) {
         let dir = tempfile::tempdir().unwrap();
         for (name, text) in files {
             fs::write(dir.path().join(name), text).unwrap();

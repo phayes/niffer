@@ -1,12 +1,60 @@
-use anyhow::{Context, Result, bail, ensure};
 use std::{
     borrow::Cow,
     collections::BTreeMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
 use wesl::{error::ResolveError, resolver::Resolver, syntax::ModulePath};
+
+/// A problem encountered while finding test files with [`TestFiles::scan`].
+#[derive(Debug, thiserror::Error)]
+pub enum ScanError {
+    /// No file suffix was supplied. Use a nonempty suffix such as `.test.wesl`.
+    #[error("the test file suffix cannot be empty")]
+    EmptySuffix,
+    /// The supplied path does not identify an existing search directory.
+    #[error("test directory {} not found", .0.display())]
+    MissingDirectory(PathBuf),
+    /// Scanning failed because a directory entry could not be read.
+    #[error("could not read {}", .path.display())]
+    Read {
+        /// Path where scanning encountered the read failure.
+        path: PathBuf,
+        /// Filesystem error describing why the read failed.
+        #[source]
+        source: io::Error,
+    },
+    /// A symbolic link was encountered at the supplied path. Scanning rejects
+    /// links rather than following or silently ignoring them.
+    #[error("symlinks are not supported: {}", .0.display())]
+    Symlink(PathBuf),
+    /// A test file cannot be given a valid WESL module name from its relative path.
+    #[error("{} cannot be a WESL module: {reason}", .path.display())]
+    InvalidModuleName {
+        /// Path of the test file whose name could not be converted.
+        path: PathBuf,
+        /// Explanation of the invalid path component or module name.
+        reason: String,
+    },
+    /// Two test files would have the same import path. Names must be unique
+    /// across all search directories.
+    #[error("{} and {} give the same test module", .first.display(), .second.display())]
+    DuplicateModule {
+        /// Path of the first file found with this module name.
+        first: PathBuf,
+        /// Path of the other file with the same module name.
+        second: PathBuf,
+    },
+    /// The search completed without finding a file with the requested suffix.
+    #[error("no test files ending in {suffix:?} found under {dirs:?}")]
+    NoFiles {
+        /// Required file-name ending, such as `.test.wesl`.
+        suffix: String,
+        /// Search roots that contained no matching test files.
+        dirs: Vec<PathBuf>,
+    },
+}
 
 /// Test files discovered on disk and made available as WESL modules.
 ///
@@ -59,18 +107,25 @@ impl TestFiles {
     /// - A symbolic link is encountered.
     /// - A path is not a valid WESL module name.
     /// - Two files produce the same module name, including across search directories.
-    pub fn scan(dirs: &[impl AsRef<Path>], suffix: &str) -> Result<Self> {
-        ensure!(!suffix.is_empty(), "the test file suffix cannot be empty");
+    pub fn scan(dirs: &[impl AsRef<Path>], suffix: &str) -> Result<Self, ScanError> {
+        if suffix.is_empty() {
+            return Err(ScanError::EmptySuffix);
+        }
         let mut files = BTreeMap::new();
         for dir in dirs {
             let dir = dir.as_ref();
-            ensure!(dir.is_dir(), "test directory {} not found", dir.display());
+            if !dir.is_dir() {
+                return Err(ScanError::MissingDirectory(dir.to_owned()));
+            }
 
             // Visit entries in name order for repeatable discovery and diagnostics.
             for entry in WalkDir::new(dir).follow_links(false).sort_by_file_name() {
-                let entry = entry?;
+                let entry = entry.map_err(|error| ScanError::Read {
+                    path: error.path().unwrap_or(dir).to_owned(),
+                    source: error.into(),
+                })?;
                 if entry.file_type().is_symlink() {
-                    bail!("symlinks are not supported: {}", entry.path().display());
+                    return Err(ScanError::Symlink(entry.into_path()));
                 }
                 let Some(stem) = entry
                     .file_name()
@@ -84,35 +139,43 @@ impl TestFiles {
                 }
 
                 // Use the path relative to this search directory, removing the test suffix.
-                let relative = entry.path().strip_prefix(dir)?;
+                let relative = entry
+                    .path()
+                    .strip_prefix(dir)
+                    .expect("walkdir yields paths below its root");
                 let mut components = relative
                     .parent()
                     .into_iter()
                     .flat_map(Path::components)
                     .map(|c| c.as_os_str().to_str().map(str::to_owned))
                     .collect::<Option<Vec<_>>>()
-                    .with_context(|| format!("non-UTF-8 path: {}", entry.path().display()))?;
+                    .ok_or_else(|| ScanError::InvalidModuleName {
+                        path: entry.path().to_owned(),
+                        reason: "the path is not valid UTF-8".into(),
+                    })?;
                 components.push(stem.to_owned());
-                let path = entry.path().to_owned();
-                if let Some(previous) = files.insert(components, path.clone()) {
-                    bail!(
-                        "{} and {} give the same test module",
-                        previous.display(),
-                        path.display()
-                    );
+                let path = entry.into_path();
+                if let Some(first) = files.insert(components, path.clone()) {
+                    return Err(ScanError::DuplicateModule {
+                        first,
+                        second: path,
+                    });
                 }
             }
         }
-        ensure!(
-            !files.is_empty(),
-            "no test files ending in {suffix:?} found under {:?}",
-            dirs.iter().map(AsRef::as_ref).collect::<Vec<_>>()
-        );
+        if files.is_empty() {
+            return Err(ScanError::NoFiles {
+                suffix: suffix.to_owned(),
+                dirs: dirs.iter().map(|dir| dir.as_ref().to_owned()).collect(),
+            });
+        }
 
         // Validate paths during scanning so callers can retrieve modules without errors.
         for (components, path) in &files {
-            module_path(components)
-                .with_context(|| format!("{} cannot be a WESL module", path.display()))?;
+            module_path(components).map_err(|reason| ScanError::InvalidModuleName {
+                path: path.clone(),
+                reason,
+            })?;
         }
         Ok(Self { files })
     }
@@ -133,10 +196,10 @@ impl TestFiles {
     }
 }
 
-// Validate path components and build `package::<components>`. The initial
-// check allows a letter or underscore followed by letters, digits, or
-// underscores, excluding `_` alone; the WESL parser then checks the path.
-fn module_path(components: &[String]) -> Result<ModulePath> {
+// Convert relative file-path components to a `package::` module path.
+// Check each component before parsing the full path so invalid names
+// produce a diagnostic that identifies the offending component.
+fn module_path(components: &[String]) -> Result<ModulePath, String> {
     for component in components {
         let mut chars = component.chars();
         let valid = chars
@@ -144,14 +207,16 @@ fn module_path(components: &[String]) -> Result<ModulePath> {
             .is_some_and(|first| first.is_alphabetic() || first == '_')
             && chars.all(|c| c.is_alphanumeric() || c == '_')
             && component != "_";
-        ensure!(valid, "`{component}` is not a WESL identifier");
+        if !valid {
+            return Err(format!("`{component}` is not a WESL identifier"));
+        }
     }
     let path = std::iter::once(TestFiles::ROOT)
         .chain(components.iter().map(String::as_str))
         .collect::<Vec<_>>()
         .join("::");
     path.parse()
-        .map_err(|e| anyhow::anyhow!("invalid module path {path}: {e}"))
+        .map_err(|e| format!("invalid module path {path}: {e}"))
 }
 
 impl Resolver for TestFiles {

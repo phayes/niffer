@@ -1,4 +1,4 @@
-use super::{ScalarValue, Value, ValueShape};
+use crate::{ScalarValue, Value, ValueShape};
 use anyhow::{Result, bail, ensure};
 use naga::{Expression, Literal, ScalarKind, TypeInner};
 use wesl::syntax::{Expression as WExpression, ExpressionNode, UnaryOperator};
@@ -140,8 +140,8 @@ pub(super) fn expected(
     let (shape, _, type_name) = shape(types, ty)?;
     check_expression(expression)?;
     let source = format!("const expected: {type_name} = {expression};");
-    let module = super::compile::parse(&source)?;
-    super::compile::validate(&module)?;
+    let module = crate::compile::parse(&source)?;
+    crate::compile::validate(&module)?;
     let constant = module.constants.iter().next().unwrap().1;
     let mut components = Vec::new();
     flatten(&module, constant.init, &mut components)?;

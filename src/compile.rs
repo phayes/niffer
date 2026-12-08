@@ -1,4 +1,4 @@
-use super::{
+use crate::{
     CompileError, CompileOptions, ModuleError, PlannedTest, ScalarValue, Step, TestBuffer, TestId,
     TestInput, TestPlan, Value, ValueShape, expectation,
 };
@@ -32,7 +32,7 @@ use wesl::syntax::{Attribute, Expression as WExpression, ExpressionNode, GlobalD
 /// failing module. No plan is returned if any module fails.
 ///
 /// Successful compilation does not guarantee that a GPU can run the plan; use
-/// [`super::Runner::check_limits`] to check device limits before execution.
+/// [`crate::Runner::check_limits`] to check device limits before execution.
 pub fn compile(input: &TestInput<'_>, options: &CompileOptions) -> Result<TestPlan, CompileError> {
     validate_options(input, options).map_err(|e| CompileError::Invalid(format!("{e:#}")))?;
     let mut compiler_options = wesl::CompileOptions {

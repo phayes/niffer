@@ -1,6 +1,21 @@
 use crate::{Mode, TestPlan};
-use anyhow::{Context, Result};
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+/// A filesystem failure while exporting shaders with [`write_wgsl`].
+/// Files written before the failure remain on disk.
+#[derive(Debug, thiserror::Error)]
+#[error("could not write {}", .path.display())]
+pub struct ExportError {
+    /// Output directory that could not be created, or shader file that could not be written.
+    pub path: PathBuf,
+    /// Filesystem error explaining why the export failed.
+    #[source]
+    pub source: io::Error,
+}
 
 /// Writes compiled test shaders to WGSL files and returns the number of files
 /// written. Use these files to inspect the generated shader code or check it
@@ -29,7 +44,7 @@ use std::{collections::BTreeSet, fs, path::Path};
 /// # Errors
 ///
 /// Returns an error if a directory cannot be created or a file cannot be written.
-pub fn write_wgsl(dir: &Path, plans: &[(Mode, TestPlan)]) -> Result<usize> {
+pub fn write_wgsl(dir: &Path, plans: &[(Mode, TestPlan)]) -> Result<usize, ExportError> {
     let mut written = BTreeSet::new();
     for (mode, plan) in plans {
         for test in plan.tests() {
@@ -42,11 +57,15 @@ pub fn write_wgsl(dir: &Path, plans: &[(Mode, TestPlan)]) -> Result<usize> {
                 continue;
             }
             if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("could not create {}", parent.display()))?;
+                fs::create_dir_all(parent).map_err(|source| ExportError {
+                    path: parent.to_owned(),
+                    source,
+                })?;
             }
-            fs::write(&target, test.wgsl())
-                .with_context(|| format!("could not write {}", target.display()))?;
+            fs::write(&target, test.wgsl()).map_err(|source| ExportError {
+                path: target.clone(),
+                source,
+            })?;
         }
     }
     Ok(written.len())

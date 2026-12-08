@@ -12,28 +12,30 @@ path = "src/bin/niffer/main.rs"
 required-features = ["cli"]
 
 [features]
-default = []
+default = ["gpu"]
+# Enables GPU execution with Runner; included in the default features.
+gpu = ["dep:pollster", "dep:wgpu"]
+# Finds test files on disk and makes their source available to the compiler.
+files = ["dep:walkdir"]
 # Loads a project's wesl.toml and niffer.toml into a test suite.
-config = ["dep:serde", "dep:serde_json", "dep:toml"]
+config = ["files", "dep:serde", "dep:serde_json", "dep:toml"]
 # The `niffer` command-line tool.
-cli = ["config", "dep:clap"]
+cli = ["config", "gpu", "dep:clap"]
 
 [dependencies]
 anyhow = "1.0"
-# naga and wgpu come from the draft Naga inline pass (gfx-rs/wgpu#10355), which
-# adds WGSL's `unrestricted_pointer_parameters`. Both are pinned to the same
-# commit of the fork that Nibe uses, so only one copy of naga is built.
-pollster = "1.0"
-naga = { git = "https://github.com/phayes/wgpu", rev = "2227b0f3898bc606d07ef5c5614961d49741beba", features = ["wgsl-in"] }
+naga = { version = "31.0.1", features = ["wgsl-in"] }
 rayon = "1.12.0"
-walkdir = "2.5"
+thiserror = "2.0"
 wesl = "=0.6.0"
-wgpu = { git = "https://github.com/phayes/wgpu", rev = "2227b0f3898bc606d07ef5c5614961d49741beba" }
 
 clap = { version = "4.6", features = ["derive"], optional = true }
+pollster = { version = "1.0", optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
 serde_json = { version = "1.0", optional = true }
 toml = { version = "1.1", optional = true }
+walkdir = { version = "2.5", optional = true }
+wgpu = { version = "31.0.1", optional = true }
 
 [dev-dependencies]
 tempfile = "3.27"

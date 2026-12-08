@@ -138,7 +138,7 @@ fn run(cli: Cli) -> Result<bool> {
     };
 
     // Request a GPU only for the test command.
-    let runner = pollster::block_on(Runner::new())?;
+    let runner = Runner::new()?;
     let report = compiled.run(&runner, &filter);
     write_report(&mut out, &report, verbose)?;
     if !report.is_success() {
@@ -156,14 +156,14 @@ fn run(cli: Cli) -> Result<bool> {
 // upward when --config is omitted.
 fn load(config: Option<&Path>) -> Result<Project> {
     let Some(path) = config else {
-        return Project::discover(&std::env::current_dir()?);
+        return Ok(Project::discover(&std::env::current_dir()?)?);
     };
     if path.is_dir() {
-        return Project::load(path);
+        return Ok(Project::load(path)?);
     }
     match path.file_name().and_then(|name| name.to_str()) {
         Some(CONFIG_FILE | WESL_FILE) if path.is_file() => {
-            Project::load(path.parent().unwrap_or(Path::new(".")))
+            Ok(Project::load(path.parent().unwrap_or(Path::new(".")))?)
         }
         _ => bail!(
             "--config must name a directory, {CONFIG_FILE}, or {WESL_FILE}: {}",

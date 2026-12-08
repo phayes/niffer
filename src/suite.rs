@@ -1,11 +1,7 @@
-use crate::{
-    CompileError, CompileOptions, Configuration, Filter, Runner, TestInput, TestPlan, TestReport,
-    compile,
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-};
+use crate::{CompileError, CompileOptions, Configuration, TestInput, TestPlan, compile};
+#[cfg(feature = "gpu")]
+use crate::{Filter, Runner, TestReport};
+use std::collections::{BTreeMap, BTreeSet};
 use wesl::{Mangler, syntax::ModulePath};
 
 /// Required lane counts used by the default suite.
@@ -76,21 +72,41 @@ impl SizeOverride {
 }
 
 impl std::str::FromStr for SizeOverride {
-    type Err = String;
+    type Err = SizeOverrideError;
 
     /// Parses an override path such as `mylib::context::WORKGROUP_SIZE`.
     /// The module path is required; a bare override name is rejected.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (module, name) = s.rsplit_once("::").ok_or_else(|| {
-            format!("size override `{s}` needs a module path, as in `package::NAME`")
-        })?;
+        let (module, name) = s
+            .rsplit_once("::")
+            .ok_or_else(|| SizeOverrideError::MissingModule(s.to_owned()))?;
         Ok(Self {
             module: module
                 .parse()
-                .map_err(|e| format!("size override `{s}`: {e}"))?,
+                .map_err(|e| SizeOverrideError::InvalidModule {
+                    input: s.to_owned(),
+                    reason: format!("{e}"),
+                })?,
             name: name.to_owned(),
         })
     }
+}
+
+/// A missing or invalid module path in a [`SizeOverride`] string.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SizeOverrideError {
+    /// The supplied string has no `::` separator. Include the declaring module,
+    /// for example `mylib::context::WORKGROUP_SIZE`, instead of just `WORKGROUP_SIZE`.
+    #[error("size override `{0}` needs a module path, as in `package::NAME`")]
+    MissingModule(String),
+    /// The part before the final `::` cannot be parsed as a WESL module path.
+    #[error("size override `{input}`: {reason}")]
+    InvalidModule {
+        /// Complete override path supplied by the caller.
+        input: String,
+        /// Parser diagnostic explaining why the module path is invalid.
+        reason: String,
+    },
 }
 
 /// Settings for testing shaders with several combinations of feature flags
@@ -102,8 +118,12 @@ impl std::str::FromStr for SizeOverride {
 /// without treating known resource limits on smaller GPUs as errors.
 ///
 /// ```no_run
+/// # #[cfg(feature = "gpu")]
 /// use niffer::{Filter, Runner, Suite, TestInput, wesl::resolver::VirtualResolver};
 ///
+/// # #[cfg(not(feature = "gpu"))]
+/// # fn main() {}
+/// # #[cfg(feature = "gpu")]
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let mut resolver = VirtualResolver::new();
 /// resolver.add_module("package::lanes".parse()?,
@@ -112,7 +132,7 @@ impl std::str::FromStr for SizeOverride {
 ///
 /// // Report compilation errors before selecting a GPU.
 /// let compiled = Suite::default().compile(&input)?;
-/// let runner = pollster::block_on(Runner::new())?;
+/// let runner = Runner::new()?;
 /// let report = compiled.run(&runner, &Filter::default());
 /// assert!(report.is_success());
 /// # Ok(())
@@ -178,6 +198,7 @@ impl CompiledSuite {
     /// details of each status.
     ///
     /// Check [`SuiteReport::is_success`] for failures and errors.
+    #[cfg(feature = "gpu")]
     pub fn run(&self, runner: &Runner, filter: &Filter) -> SuiteReport {
         let modes = self
             .plans
@@ -208,6 +229,7 @@ impl CompiledSuite {
 }
 
 /// One mode's results in a [`SuiteReport`].
+#[cfg(feature = "gpu")]
 #[derive(Clone, Debug)]
 pub struct ModeReport {
     /// Label from [`Mode::name`].
@@ -223,6 +245,7 @@ pub struct ModeReport {
 ///
 /// Review the skips as well as the pass count: skipped tests have not been
 /// checked on this GPU.
+#[cfg(feature = "gpu")]
 #[derive(Clone, Debug, Default)]
 pub struct SuiteReport {
     /// GPU adapter information, if available from the runner.
@@ -231,6 +254,7 @@ pub struct SuiteReport {
     pub modes: Vec<ModeReport>,
 }
 
+#[cfg(feature = "gpu")]
 impl SuiteReport {
     /// Counts passing test/configuration pairs across all modes.
     pub fn passed(&self) -> usize {
@@ -259,45 +283,37 @@ impl SuiteReport {
     }
 }
 
-/// Why [`Suite::compile`] could not prepare the suite for execution.
-#[derive(Debug)]
+/// An error that prevented [`Suite::compile`] from preparing the tests.
+#[derive(Debug, thiserror::Error)]
 pub enum SuiteError {
-    /// Invalid suite settings, such as duplicate mode names or zero sizes.
+    /// Suite settings failed validation before compilation began. The message
+    /// identifies the problem, such as duplicate mode names or a zero lane count.
+    #[error("{0}")]
     Invalid(String),
-    /// Every mode that failed to compile, paired with its error, in suite order.
-    /// The displayed text groups identical problems within each mode by test
-    /// module, then groups matching messages across modes, naming all affected
-    /// modes. Messages match only when their module names also match.
+    /// Compilation errors paired with their mode names, in suite order.
+    /// All modes are attempted; only failed modes appear here. Displaying
+    /// the error combines matching diagnostics and names the affected modes
+    /// and test modules.
+    #[error("{}", compile_messages(.0))]
     Compile(Vec<(String, CompileError)>),
-    /// Modules with no active `test_` functions in any mode. Check that the
-    /// configured modes enable the `@if` flags used by their tests.
+    /// Names of modules with no active `test_` functions in any mode.
+    /// Add tests or enable the WESL `@if` flags needed to include existing tests.
+    #[error("test module(s) {0:?} have no test_ functions under any mode")]
     Untested(Vec<String>),
 }
 
-impl fmt::Display for SuiteError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Invalid(message) => f.write_str(message),
-            Self::Compile(failures) => {
-                // Module names are already included in each message. Group matching
-                // messages across modes and name every mode that produced them.
-                let messages = failures.iter().flat_map(|(mode, error)| {
-                    error
-                        .messages()
-                        .into_iter()
-                        .map(move |message| (mode.as_str(), message))
-                });
-                f.write_str(&crate::grouped_messages(messages, "mode", "modes").join("\n"))
-            }
-            Self::Untested(modules) => write!(
-                f,
-                "test module(s) {modules:?} have no test_ functions under any mode"
-            ),
-        }
-    }
+// Combine identical diagnostics across modes and list the affected mode
+// names. Each diagnostic already includes its test module names, so
+// errors from different modules remain separate.
+fn compile_messages(failures: &[(String, CompileError)]) -> String {
+    let messages = failures.iter().flat_map(|(mode, error)| {
+        error
+            .messages()
+            .into_iter()
+            .map(move |message| (mode.as_str(), message))
+    });
+    crate::grouped_messages(messages, "mode", "modes").join("\n")
 }
-
-impl std::error::Error for SuiteError {}
 
 impl Suite {
     /// Compiles all modes at every size in [`Self::sizes`] and

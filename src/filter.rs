@@ -15,14 +15,14 @@ use crate::TestId;
 /// and displaying names.
 ///
 /// ```
-/// use niffer::{Filter, TestFiles, TestId};
+/// use niffer::{Filter, TestId};
 ///
 /// let id = TestId {
 ///     module: "package::math::div".into(),
 ///     function: "test_rounds_up".into(),
 ///     configuration: "invocation".into(),
 /// };
-/// let filter = Filter::new(vec!["math::div::".into()]).strip_root(TestFiles::ROOT);
+/// let filter = Filter::new(vec!["math::div::".into()]).strip_root("package");
 /// assert!(filter.matches(&id));
 /// assert_eq!(filter.name(&id), "math::div::test_rounds_up");
 /// ```

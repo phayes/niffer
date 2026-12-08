@@ -14,12 +14,25 @@
 //!
 //! - [`compile()`] and [`Runner`] compile and execute a single test plan.
 //! - [`Suite`] tests combinations of feature flags and workgroup sizes.
-//! - [`TestFiles`] discovers test files on disk.
+//! - [`TestFiles`] finds test files on disk and makes them available to the
+//!   compiler. Enable the `files` feature to use it.
 //! - [`write_report`] formats suite results; [`write_test_report`] formats one plan.
 //!
-//! No crate features are enabled by default. Enable `config` to load project
-//! settings with `config::Project`, or `cli` to build the `niffer` command
-//! (which also enables `config`).
+//! # Crate features
+//!
+//! Compilation, plan inspection, WGSL export, and test filtering work without
+//! a GPU and are available with any feature selection. Enable these Cargo
+//! features for additional functionality:
+//!
+//! - `gpu` (enabled by default): execute tests with `Runner` or
+//!   `CompiledSuite::run`, and format suite results with `write_report`.
+//!   Set `default-features = false` in your dependency declaration if you only
+//!   need to compile or inspect tests and want to omit the GPU dependencies.
+//! - `files`: find test files on disk with `TestFiles` and resolve their source
+//!   code during compilation.
+//! - `config`: load project settings from `wesl.toml` and `niffer.toml` with
+//!   `config::Project`. Also enables `files`.
+//! - `cli`: build the `niffer` command-line tool. Also enables `config` and `gpu`.
 //!
 //! # Writing shader tests
 //!
@@ -249,9 +262,14 @@
 //! It compiles one plan, opens a GPU, and checks the returned report.
 //!
 //! ```no_run
+//! # #[cfg(feature = "gpu")]
 //! use niffer::{compile, CompileOptions, Runner, TestInput};
+//! # #[cfg(feature = "gpu")]
 //! use niffer::wesl::resolver::VirtualResolver;
 //!
+//! # #[cfg(not(feature = "gpu"))]
+//! # fn main() {}
+//! # #[cfg(feature = "gpu")]
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let mut resolver = VirtualResolver::new();
 //! let module = "package::arithmetic".parse()?;
@@ -267,7 +285,7 @@
 //! };
 //! let plan = compile(&input, &CompileOptions::default())?;
 //! // Select a GPU and run the compiled tests, waiting for their results.
-//! let report = pollster::block_on(Runner::new())?.run(&plan);
+//! let report = Runner::new()?.run(&plan);
 //! // Execution errors are recorded in the report alongside test failures.
 //! assert!(report.is_success(), "{report:#?}");
 //! # Ok(())
@@ -281,9 +299,11 @@
 //!
 //! ## Read files and test multiple configurations
 //!
-//! Use the [`TestFiles`] example to discover files on disk and connect library
-//! imports with a WESL router. With the `config` feature, `config::Project`
-//! loads the same project settings as the CLI.
+//! Enable `files` and follow the [`TestFiles`] example to find test files and
+//! connect their imports to library sources. The example uses a WESL router
+//! to associate import names with source locations. To load project settings
+//! from configuration files, as the CLI does, enable `config` and use
+//! `config::Project`.
 //!
 //! Use [`Suite::compile`] to prepare tests for several modes (combinations of
 //! feature flags) and workgroup sizes, then [`CompiledSuite::run`] to execute
@@ -329,33 +349,42 @@
 mod compile;
 #[cfg(feature = "config")]
 pub mod config;
+#[cfg(feature = "files")]
 mod discover;
 mod expectation;
 mod export;
 mod filter;
+#[cfg(feature = "gpu")]
 mod gpu;
 mod report;
 mod suite;
 mod text;
 
 pub use compile::compile;
-pub use discover::TestFiles;
-pub use export::write_wgsl;
+#[cfg(feature = "files")]
+pub use discover::{ScanError, TestFiles};
+pub use export::{ExportError, write_wgsl};
 pub use filter::Filter;
-pub use gpu::Runner;
+#[cfg(feature = "gpu")]
+pub use gpu::{DeviceError, LimitError, Runner};
 pub use report::{
     Component, Failure, ScalarValue, SkipReason, Status, TestOutcome, TestReport, Value, ValueShape,
 };
-pub use suite::{CompiledSuite, Mode, ModeReport, SizeOverride, Suite, SuiteError, SuiteReport};
-pub use text::{write_report, write_test_report};
+pub use suite::{CompiledSuite, Mode, SizeOverride, SizeOverrideError, Suite, SuiteError};
+#[cfg(feature = "gpu")]
+pub use suite::{ModeReport, SuiteReport};
+#[cfg(feature = "gpu")]
+pub use text::write_report;
+pub use text::write_test_report;
 /// The WESL compiler used by niffer. Use this re-export for resolver and module
 /// path types compatible with [`TestInput`].
 pub use wesl;
 /// The GPU API used by niffer. Use this re-export to create a compatible device
 /// for [`Runner::from_device`].
+#[cfg(feature = "gpu")]
 pub use wgpu;
 
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 use wesl::{resolver::Resolver, syntax::ModulePath};
 
 /// Test modules and the resolver used to read them. See the [crate guide](self)
@@ -454,7 +483,7 @@ impl Default for CompileOptions {
 /// Identifies a test function and the configuration used to run it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TestId {
-    /// Path of the test module, for example `package::arithmetic`.
+    /// Test module being compiled when the problem occurred, such as `package::arithmetic`.
     pub module: String,
     /// Test function name as written in the source, including `test_`.
     pub function: String,
@@ -472,6 +501,9 @@ pub struct PlannedTest {
     workgroup_size: u32,
     required: bool,
     workgroup_storage_bytes: u64,
+    // The GPU runner uses the fields marked `allow(dead_code)`;
+    // they may be unused when the `gpu` feature is disabled.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     enable_subgroups: bool,
     expected: Value,
     wgsl: Arc<str>,
@@ -480,17 +512,21 @@ pub struct PlannedTest {
     // Fresh storage buffers for this test and its setup dispatches.
     buffers: Vec<TestBuffer>,
     // Setup dispatches in execution order.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     setup: Vec<Step>,
     // Group 1 bindings paired with indices into `buffers`.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     bindings: Vec<(u32, usize)>,
 }
 
 #[derive(Clone, Debug)]
 struct TestBuffer {
     words: u32,
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     fill: u32,
 }
 
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 #[derive(Clone, Debug)]
 struct Step {
     entry_point: String,
@@ -548,8 +584,15 @@ impl PlannedTest {
             .map(|buffer| u64::from(buffer.words) * 4)
             .collect()
     }
+    // Total result words: one 32-bit word per returned component per lane.
+    #[cfg(feature = "gpu")]
     fn slots(&self) -> usize {
         self.workgroup_size as usize * self.expected.components.len()
+    }
+    // Bytes needed for all lanes' results, with four bytes per component.
+    #[cfg(feature = "gpu")]
+    fn result_bytes(&self) -> u64 {
+        u64::from(self.workgroup_size) * self.expected.components.len() as u64 * 4
     }
 }
 
@@ -583,30 +626,28 @@ impl TestPlan {
     }
 }
 
-/// A compilation failure identifying the test module and the problem found.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The first compilation problem found in a test module or its imports.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("in test module {module}: {diagnostic}")]
 pub struct ModuleError {
-    /// Path of the test module, for example `package::arithmetic`.
+    /// Test module being compiled when the problem occurred, such as `package::arithmetic`.
     pub module: String,
-    /// The first problem found while compiling the module or its imports.
+    /// Description of the compilation problem, including details from the compiler.
     pub diagnostic: String,
 }
 
-impl fmt::Display for ModuleError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "in test module {}: {}", self.module, self.diagnostic)
-    }
-}
-
-/// Why [`compile()`] could not produce a test plan.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// An error from [`compile()`] that prevented creation of a test plan.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CompileError {
-    /// The inputs or settings are invalid, so no module was compiled.
+    /// Invalid inputs or settings prevented compilation from starting.
+    /// Contains a description of what needs to be corrected.
+    #[error("{0}")]
     Invalid(String),
-    /// A separate entry for every test module that failed to compile, in input
-    /// order, with the first problem found in the module or its imports.
-    /// The displayed text groups identical problems and names all affected
-    /// test modules, for example `in test modules a, b: ...`.
+    /// Compilation problems, one per failing test module in input order.
+    /// Each entry reports the first problem found in that module or its imports.
+    /// Displaying the error combines identical diagnostics and lists the
+    /// affected modules together.
+    #[error("{}", self.messages().join("\n"))]
     Modules(Vec<ModuleError>),
 }
 
@@ -650,23 +691,3 @@ pub(crate) fn grouped_messages<'a>(
         })
         .collect()
 }
-
-impl fmt::Display for CompileError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.messages().join("\n"))
-    }
-}
-impl std::error::Error for CompileError {}
-
-/// An error that prevented [`Runner::new`] from opening a GPU device.
-#[derive(Debug)]
-pub struct DeviceError {
-    /// Explanation of why no device could be opened.
-    pub diagnostic: String,
-}
-impl fmt::Display for DeviceError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.diagnostic)
-    }
-}
-impl std::error::Error for DeviceError {}
