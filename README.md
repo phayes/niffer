@@ -2,14 +2,7 @@
 
 niffer is an experimental testing framework for WESL shaders. Write tests
 alongside your shader code and run them on a GPU, with support for testing
-different workgroup sizes and feature combinations. You can also check that
-your tests compile without a GPU.
-
-- [Get started](#get-started): install the CLI and run your first test.
-- [Write tests](#write-tests): choose return values and test multiple GPU lanes.
-- [Use the CLI](#use-the-cli): select tests, check compilation, and export WGSL.
-- [Configure a project](#configure-a-project): set imports, workgroup sizes, and modes.
-- [Use the Rust API](#use-the-rust-api): compile and run tests from your application.
+different workgroup sizes and feature combinations.
 
 ## Get started
 
@@ -172,10 +165,7 @@ saved alongside it.
 
 ### Select a GPU
 
-Set these environment variables before running `niffer test`:
-
 - `WGPU_BACKEND`: limit backends, for example to `vulkan`, `metal`, `dx12`, or `gl`.
-- `WGPU_POWER_PREF`: request `low` or `high` power preference.
 
 GPU execution fails if no suitable adapter is available.
 
@@ -242,23 +232,16 @@ the path of your override. It is set to `1` for tests with no arguments.
 
 The crate's `config` module documents all settings and defaults.
 
-## Use the Rust API
+## Examples
 
-Choose the API for the task:
+See the [Examples](https://github.com/phayes/niffer/tree/master/examples) directory for complete examples. 
 
-- **`compile` and `Runner`** compile and run tests from any WESL resolver.
-- **`Suite`** tests multiple modes and workgroup sizes.
-- **`TestFiles`** discovers files on disk.
-- **`config::Project`** loads project settings with the `config` feature enabled.
-- **`write_report`** formats suite results as CLI-style text.
+## Rust API
 
-A run can complete even when assertions fail. Check the report's `is_success()`
-method, and review skips and test counts when you need to confirm coverage.
+niffer also comes with a rust API for using niffer within your own rust projects. 
 
-No crate features are enabled by default. Enable `config` for project settings
-or `cli` for the command-line tool, which also enables `config`. Use the
-`niffer::wesl` and `niffer::wgpu` re-exports when you need compatible resolver
-or device types.
+Until niffer is released to crates.io, you can access these docs with:
 
-Build the crate documentation with `cargo doc --all-features --no-deps --open`
-for Rust examples using sources in memory and files on disk.
+```bash
+cargo doc --open
+```
