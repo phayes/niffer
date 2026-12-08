@@ -1,4 +1,4 @@
-use crate::{PlannedTest, SkipReason, Status, TestBuffer, TestOutcome, TestPlan, TestReport};
+use crate::{PlannedTest, SkipReason, Status, TestOutcome, TestPlan, TestReport, plan::TestBuffer};
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 use std::sync::Arc;

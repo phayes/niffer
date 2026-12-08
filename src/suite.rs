@@ -312,7 +312,7 @@ fn compile_messages(failures: &[(String, CompileError)]) -> String {
             .into_iter()
             .map(move |message| (mode.as_str(), message))
     });
-    crate::grouped_messages(messages, "mode", "modes").join("\n")
+    crate::compile::grouped_messages(messages, "mode", "modes").join("\n")
 }
 
 impl Suite {

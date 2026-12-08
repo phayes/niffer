@@ -1,6 +1,7 @@
 use crate::{
-    CompileError, CompileOptions, ModuleError, PlannedTest, ScalarValue, Step, TestBuffer, TestId,
-    TestInput, TestPlan, Value, ValueShape, expectation,
+    CompileOptions, PlannedTest, ScalarValue, TestId, TestInput, TestPlan, Value, ValueShape,
+    expectation,
+    plan::{Step, TestBuffer},
 };
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
@@ -10,6 +11,72 @@ use std::{
     sync::Arc,
 };
 use wesl::syntax::{Attribute, Expression as WExpression, ExpressionNode, GlobalDeclaration};
+
+/// The first compilation problem found in a test module or its imports.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("in test module {module}: {diagnostic}")]
+pub struct ModuleError {
+    /// Test module being compiled when the problem occurred, such as `package::arithmetic`.
+    pub module: String,
+    /// Description of the compilation problem, including details from the compiler.
+    pub diagnostic: String,
+}
+
+/// An error from [`compile()`] that prevented creation of a test plan.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CompileError {
+    /// Invalid inputs or settings prevented compilation from starting.
+    /// Contains a description of what needs to be corrected.
+    #[error("{0}")]
+    Invalid(String),
+    /// Compilation problems, one per failing test module in input order.
+    /// Each entry reports the first problem found in that module or its imports.
+    /// Displaying the error combines identical diagnostics and lists the
+    /// affected modules together.
+    #[error("{}", self.messages().join("\n"))]
+    Modules(Vec<ModuleError>),
+}
+
+impl CompileError {
+    // Return the invalid-input message unchanged, or group identical module
+    // problems into messages that name all affected test modules.
+    pub(crate) fn messages(&self) -> Vec<String> {
+        match self {
+            Self::Invalid(message) => vec![message.clone()],
+            Self::Modules(errors) => grouped_messages(
+                errors
+                    .iter()
+                    .map(|error| (error.module.as_str(), error.diagnostic.clone())),
+                "in test module",
+                "in test modules",
+            ),
+        }
+    }
+}
+
+// Group identical messages and prefix each with its module or mode names,
+// using the singular prefix for one name and the plural prefix for several.
+// For example: `in test modules a, b: message`. Keep first-appearance order.
+pub(crate) fn grouped_messages<'a>(
+    pairs: impl IntoIterator<Item = (&'a str, String)>,
+    singular: &str,
+    plural: &str,
+) -> Vec<String> {
+    let mut groups: Vec<(String, Vec<&str>)> = Vec::new();
+    for (label, message) in pairs {
+        match groups.iter_mut().find(|(seen, _)| *seen == message) {
+            Some((_, labels)) => labels.push(label),
+            None => groups.push((message, vec![label])),
+        }
+    }
+    groups
+        .iter()
+        .map(|(message, labels)| {
+            let noun = if labels.len() == 1 { singular } else { plural };
+            format!("{noun} {}: {message}", labels.join(", "))
+        })
+        .collect()
+}
 
 /// Compiles the requested test modules into a plan without using a GPU.
 ///
