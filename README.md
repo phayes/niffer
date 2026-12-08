@@ -71,9 +71,12 @@ actual values. Supported return types are:
 - Matrices of `f32`.
 - Fixed-size arrays of those scalar types, such as `array<u32, 6>`.
 
-The expectation must match the return type and shape. Use literals or scalar,
-vector, matrix, and array constructors in `@expects(...)`. For a calculated
-expectation, compare inside the test and return a boolean.
+The expectation must match the return type and shape. `@expects(...)` takes a
+WGSL constant expression: literals, constructors, arithmetic such as `1u + 2u`,
+and builtins allowed in constant expressions, such as `abs(-1)`. It cannot use
+named constants or functions declared in your shader, and a builtin name always
+means the WGSL builtin. For other calculated expectations, compare inside the
+test and return a boolean.
 
 Floating-point comparisons are exact. To allow rounding differences, choose
 a tolerance appropriate to your calculation and compare inside the test:
@@ -130,9 +133,12 @@ niffer export-wgsl out/                # export shaders without a GPU
 
 ### Select tests and configurations
 
-- **Name filters** are case-sensitive substrings, such as `math::div` in
-  `math::div::test_rounds_up`. Multiple filters match any of the supplied
-  strings. Filters limit execution; all tests in the selected modes still compile.
+- **Name filters** are case-sensitive substrings of the full test name shown in
+  reports, such as `math::div` in `package::math::div::test_rounds_up`. Because
+  the `package` root is part of the name, `package` matches every test and
+  `::stats` matches the top-level `package::stats` module. Multiple filters match any of the
+  supplied strings. Filters limit execution; all tests in the selected modes still
+  compile.
 - **`--mode NAME`** selects a configured mode. Repeat it to select several modes.
   Each discovered test file must contain a test in at least one selected mode.
 - **`--sizes 1,3,8`** replaces required workgroup sizes. Other configured optional

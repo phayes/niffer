@@ -38,9 +38,11 @@ enum Command {
     /// Run tests on a GPU and report failures, errors, skipped counts, and totals.
     /// Exits nonzero on test failures, compilation errors, or GPU errors.
     Test {
-        /// Run names containing any of these case-sensitive substrings.
-        /// Names look like math::div::test_half for a function in
-        /// math/div.test.wesl. No filters runs all tests; all tests still compile.
+        /// Run tests whose full names contain any of these case-sensitive strings.
+        /// Names look like package::math::div::test_half, so `package`, or part of it
+        /// such as `age`, matches every test. `::stats` matches a top-level `stats`
+        /// module (package::stats) as well as nested ones such as package::geom::stats.
+        /// With no filters, run all tests. All tests compile regardless of filters.
         filters: Vec<String>,
         /// Print passing tests as well as failures.
         #[arg(short, long)]
@@ -108,7 +110,7 @@ fn run(cli: Cli) -> Result<bool> {
     // Make both test modules and library imports available to the compiler.
     let files = project.test_files()?;
     let modules = files.modules();
-    let filter = Filter::new(filters).strip_root(TestFiles::ROOT);
+    let filter = Filter::new(filters);
     let mut router = project.router()?;
     router.mount_resolver(TestFiles::ROOT.parse()?, files);
     let input = TestInput {

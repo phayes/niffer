@@ -1,18 +1,20 @@
 use crate::TestId;
 
-/// Selects tests by matching part of their names.
+/// Selects tests whose full names contain any of the supplied patterns.
 ///
-/// A test name combines its module path and function name, for example
-/// `package::math::div::test_rounds_up`. Either `math::div` or `rounds_up`
-/// selects this test.
+/// Patterns match the module path and function name shown in reports, such as
+/// `package::math::div::test_rounds_up`. Both `math::div` and `rounds_up`
+/// match this name.
 ///
-/// - Patterns are case-sensitive substrings, not regular expressions.
+/// - Patterns are case-sensitive text, not regular expressions. The `package`
+///   prefix is part of every CLI test name, so both `package` and `age` match
+///   every CLI test. A pattern such as `::stats` matches `package::stats` as
+///   well as `package::geom::stats`.
 /// - Any matching pattern selects the test; an empty list selects all tests.
 /// - Configuration labels such as `workgroup_size=8` are excluded, so filters
 ///   cannot select individual configurations.
 ///
-/// Use [`Self::strip_root`] to remove a leading module prefix before matching
-/// and displaying names.
+/// This example matches the module path, but not the configuration label:
 ///
 /// ```
 /// use niffer::{Filter, TestId};
@@ -22,52 +24,31 @@ use crate::TestId;
 ///     function: "test_rounds_up".into(),
 ///     configuration: "invocation".into(),
 /// };
-/// let filter = Filter::new(vec!["math::div::".into()]).strip_root("package");
-/// assert!(filter.matches(&id));
-/// assert_eq!(filter.name(&id), "math::div::test_rounds_up");
+/// assert!(Filter::new(vec!["math::div::".into()]).matches(&id));
+/// assert!(!Filter::new(vec!["invocation".into()]).matches(&id));
 /// ```
 #[derive(Clone, Debug, Default)]
 pub struct Filter {
     patterns: Vec<String>,
-    root: Option<String>,
 }
 
 impl Filter {
-    /// Creates a filter matching any supplied substring. An empty list matches all tests.
+    /// Creates a filter from case-sensitive substrings of full test names.
+    /// A test matches if any substring matches. An empty list matches all tests.
     pub fn new(patterns: Vec<String>) -> Self {
-        Self {
-            patterns,
-            root: None,
-        }
+        Self { patterns }
     }
 
-    /// Removes the prefix `root::` from names used for matching and display.
-    /// Names without that prefix are unchanged.
-    pub fn strip_root(mut self, root: impl Into<String>) -> Self {
-        self.root = Some(root.into());
-        self
-    }
-
-    /// Returns true when no patterns were supplied, so every test matches.
+    /// Returns `true` if the pattern list is empty. An empty filter matches all tests.
     pub fn is_empty(&self) -> bool {
         self.patterns.is_empty()
     }
 
-    /// Returns the module and function name used for matching, with any
-    /// configured root prefix removed. Excludes the configuration label.
-    pub fn name(&self, id: &TestId) -> String {
-        let module = self
-            .root
-            .as_deref()
-            .and_then(|root| id.module.strip_prefix(root)?.strip_prefix("::"))
-            .unwrap_or(&id.module);
-        format!("{module}::{}", id.function)
-    }
-
-    /// Returns true if the name from [`Self::name`] contains any pattern.
-    /// Always returns true when the pattern list is empty.
+    /// Returns `true` if the full `module::function` name contains any pattern.
+    /// Matching is case-sensitive and ignores `id.configuration`.
+    /// An empty pattern list matches every test.
     pub fn matches(&self, id: &TestId) -> bool {
-        let name = self.name(id);
+        let name = format!("{}::{}", id.module, id.function);
         self.is_empty() || self.patterns.iter().any(|p| name.contains(p.as_str()))
     }
 }
@@ -77,48 +58,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn filters_match_substrings_of_the_root_relative_name() {
+    fn filters_match_substrings_of_the_full_name() {
         let id = TestId {
             module: "package::stats::online".into(),
             function: "test_mean".into(),
             configuration: "workgroup_size=1".into(),
         };
         let matches = |filters: &[&str]| {
-            Filter::new(filters.iter().map(|f| f.to_string()).collect())
-                .strip_root("package")
-                .matches(&id)
+            Filter::new(filters.iter().map(|f| f.to_string()).collect()).matches(&id)
         };
         assert!(matches(&[]));
         assert!(matches(&["stats::online"]));
         assert!(matches(&["stats::online::test_mean"]));
         assert!(matches(&["online::test_me"]));
         assert!(matches(&["hash", "test_mean"]));
-        // Matching excludes both the removed root prefix and the configuration label.
-        assert!(!matches(&["package::stats"]));
+        // Patterns can match all or part of the `package` prefix.
+        assert!(matches(&["package::stats"]));
+        assert!(matches(&["package::stats::online::test_mean"]));
+        assert!(matches(&["age"]));
+        // A configuration label alone cannot select a test.
         assert!(!matches(&["workgroup_size"]));
         assert!(!matches(&["hash", "geom"]));
     }
 
     #[test]
-    fn only_a_whole_leading_root_component_is_stripped() {
-        let filter = Filter::new(Vec::new()).strip_root("tests");
-        let name = |module: &str| {
-            filter.name(&TestId {
-                module: module.into(),
-                function: "test_x".into(),
-                configuration: String::new(),
-            })
+    fn a_leading_separator_matches_any_module_level() {
+        let id = |module: &str| TestId {
+            module: module.into(),
+            function: "test_x".into(),
+            configuration: String::new(),
         };
-        assert_eq!(name("tests::a"), "a::test_x");
-        assert_eq!(name("testsuite::a"), "testsuite::a::test_x");
-        assert_eq!(name("other::tests::a"), "other::tests::a::test_x");
-        assert_eq!(
-            Filter::default().name(&TestId {
-                module: "tests::a".into(),
-                function: "test_x".into(),
-                configuration: String::new(),
-            }),
-            "tests::a::test_x"
-        );
+        let filter = Filter::new(vec!["::stats".into()]);
+        assert!(filter.matches(&id("package::stats")));
+        assert!(filter.matches(&id("package::geom::stats")));
+        assert!(!filter.matches(&id("package::statistics")));
+        // The name `stats::test_x` has no `::` before `stats`.
+        assert!(!filter.matches(&id("stats")));
     }
 }

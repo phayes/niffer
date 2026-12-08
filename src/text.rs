@@ -1,4 +1,4 @@
-use crate::{Component, SkipReason, Status, SuiteReport, TestReport, ValueShape};
+use crate::{SkipReason, Status, SuiteReport, TestReport};
 use std::{collections::BTreeSet, io};
 
 /// Maximum lane indices and mismatch details shown per failing test.
@@ -99,19 +99,8 @@ pub fn write_test_report(
             Status::Failed { actual, failures } => (actual, failures),
         };
 
-        // Collect failed component indices. Flatten matrix coordinates column
-        // by column, then summarize the affected lanes.
-        let indices: BTreeSet<_> = failures
-            .iter()
-            .map(|f| match f.component {
-                Component::Scalar => 0,
-                Component::Vector(i) | Component::Array(i) => i,
-                Component::Matrix { column, row } => match result.expected.shape {
-                    ValueShape::Matrix { rows, .. } => column * rows + row,
-                    _ => unreachable!("matrix component of a non-matrix value"),
-                },
-            })
-            .collect();
+        // List each mismatched component once, then summarize which lanes failed.
+        let indices: BTreeSet<_> = failures.iter().map(|f| f.index).collect();
         let mut summary = format!(
             "failed assertions {:?} of {}",
             Vec::from_iter(indices),
@@ -139,7 +128,10 @@ pub fn write_test_report(
             writeln!(
                 out,
                 "    lane {} {:?}: expected {}, received {}",
-                failure.lane, failure.component, failure.expected, failure.actual
+                failure.lane,
+                result.expected.shape.component(failure.index),
+                failure.expected,
+                failure.actual
             )?;
         }
         if failures.len() > SHOWN {
@@ -159,7 +151,9 @@ pub fn write_test_report(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Failure, ModeReport, ScalarValue, TestId, TestOutcome, Value};
+    use crate::{
+        Failure, LimitError, ModeReport, ScalarValue, TestId, TestOutcome, Value, ValueShape,
+    };
 
     fn id(function: &str, configuration: &str) -> TestId {
         TestId {
@@ -182,7 +176,7 @@ mod tests {
             .iter()
             .map(|&lane| Failure {
                 lane,
-                component: Component::Scalar,
+                index: 0,
                 actual: ScalarValue::Bool(false),
                 expected: ScalarValue::Bool(true),
             })
@@ -208,9 +202,9 @@ mod tests {
 
     fn sample() -> SuiteReport {
         let limit = || {
-            Status::Skipped(SkipReason::DeviceLimit {
-                diagnostic: "workgroup size 512 exceeds device limits".into(),
-            })
+            Status::Skipped(SkipReason::DeviceLimit(LimitError::WorkgroupSize {
+                size: 512,
+            }))
         };
         let subgroup = || Status::Skipped(SkipReason::MissingFeature("SUBGROUP".into()));
         let filtered = || Status::Skipped(SkipReason::Filtered);

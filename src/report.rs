@@ -1,4 +1,4 @@
-use crate::{PlannedTest, TestId};
+use crate::{LimitError, PlannedTest, TestId};
 use std::fmt;
 
 /// One scalar in a shader result or expectation.
@@ -44,6 +44,38 @@ pub enum ValueShape {
     Array(usize),
 }
 
+impl ValueShape {
+    /// Converts a zero-based index in [`Value::components`] to a position
+    /// within a value of this shape: the scalar itself, a vector or array index,
+    /// or a matrix column and row. Matrix components are counted one column at a time.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` is not less than the shape's number of components.
+    ///
+    /// ```
+    /// use niffer::{Component, ValueShape};
+    ///
+    /// let shape = ValueShape::Matrix { columns: 2, rows: 3 };
+    /// assert_eq!(shape.component(4), Component::Matrix { column: 1, row: 1 });
+    /// ```
+    pub fn component(&self, index: usize) -> Component {
+        assert!(
+            index < crate::expectation::component_count(self),
+            "component index {index} is out of range for {self:?}"
+        );
+        match *self {
+            Self::Scalar => Component::Scalar,
+            Self::Vector(_) => Component::Vector(index),
+            Self::Matrix { rows, .. } => Component::Matrix {
+                column: index / rows,
+                row: index % rows,
+            },
+            Self::Array(_) => Component::Array(index),
+        }
+    }
+}
+
 /// A complete shader result or expectation.
 ///
 /// ```
@@ -86,8 +118,10 @@ pub enum Component {
 pub struct Failure {
     /// Zero-based local invocation index.
     pub lane: u32,
-    /// Position within the scalar, vector, matrix, or array result.
-    pub component: Component,
+    /// Zero-based index of the mismatched value in [`Value::components`].
+    /// Matrix elements are counted one column at a time. Pass this index to
+    /// [`ValueShape::component`] on the expected value's shape to get its position.
+    pub index: usize,
     /// Value returned by the shader.
     pub actual: ScalarValue,
     /// Value required by `@expects`.
@@ -99,11 +133,9 @@ pub struct Failure {
 pub enum SkipReason {
     /// The test was excluded by the selection passed to the runner.
     Filtered,
-    /// The test's configuration is optional and exceeds a GPU resource limit.
-    DeviceLimit {
-        /// Explanation of the limit that was exceeded.
-        diagnostic: String,
-    },
+    /// An optional test configuration needs more GPU resources than the device
+    /// supports. The enclosed error describes the limit that was exceeded.
+    DeviceLimit(LimitError),
     /// A required GPU feature is not enabled on the device. The string names
     /// the feature, such as `SUBGROUP`.
     MissingFeature(String),
@@ -113,7 +145,7 @@ impl fmt::Display for SkipReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Filtered => f.write_str("filtered out"),
-            Self::DeviceLimit { diagnostic } => f.write_str(diagnostic),
+            Self::DeviceLimit(error) => error.fmt(f),
             Self::MissingFeature(feature) => {
                 write!(f, "device does not support {feature}")
             }
@@ -253,18 +285,9 @@ pub(crate) fn evaluate(test: &PlannedTest, slots: &[u32]) -> Status {
             };
             components.push(value);
             if value != expected {
-                let component = match test.expected.shape {
-                    ValueShape::Scalar => Component::Scalar,
-                    ValueShape::Vector(_) => Component::Vector(index),
-                    ValueShape::Matrix { rows, .. } => Component::Matrix {
-                        column: index / rows,
-                        row: index % rows,
-                    },
-                    ValueShape::Array(_) => Component::Array(index),
-                };
                 failures.push(Failure {
                     lane: lane as u32,
-                    component,
+                    index,
                     actual: value,
                     expected,
                 });
@@ -311,7 +334,8 @@ mod tests {
             panic!("expected a failure, got {status:?}");
         };
         assert_eq!(failures.len(), 2);
-        assert_eq!(failures[0].component, Component::Vector(1));
+        let shape = &plan.tests()[0].expected().shape;
+        assert_eq!(shape.component(failures[0].index), Component::Vector(1));
         assert_eq!(failures[0].actual, ScalarValue::F32(1.5));
         assert!(matches!(failures[1].actual, ScalarValue::F32(v) if v.is_nan()));
         assert!(

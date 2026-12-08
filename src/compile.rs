@@ -226,10 +226,14 @@ pub fn compile(input: &TestInput<'_>, options: &CompileOptions) -> Result<TestPl
     let compiled: Vec<_> = linked
         .into_par_iter()
         .map(|(name, linked)| {
-            let mut overrides = None;
-            let result =
-                linked.and_then(|linked| compile_module(linked, &name, options, &mut overrides));
-            (name, result, overrides)
+            let outcome = match linked {
+                Ok(linked) => compile_module(linked, &name, options),
+                Err(error) => ModuleOutcome {
+                    overrides: None,
+                    result: Err(error),
+                },
+            };
+            (name, outcome)
         })
         .collect();
 
@@ -239,7 +243,7 @@ pub fn compile(input: &TestInput<'_>, options: &CompileOptions) -> Result<TestPl
     let mut modules_without_tests = Vec::new();
     let mut errors = Vec::new();
     let mut resolutions = Vec::new();
-    for (module, result, overrides) in compiled {
+    for (module, ModuleOutcome { overrides, result }) in compiled {
         resolutions.push(overrides);
         match result {
             Ok(module_tests) => {
@@ -898,8 +902,9 @@ fn pipeline_number(value: ScalarValue) -> f64 {
 
 // Result of matching one configured reference against a test module and its imports.
 enum Resolution {
-    // The override is present in the combined shader and can be set using `key`.
-    // `zero` identifies its scalar type; `ty` is the WGSL type name for diagnostics.
+    // The override can be set in the compiled shader using `key`.
+    // `zero` is a zero value of the required type, so a configured value must be
+    // the same `ScalarValue` variant; `ty` names that type in error messages.
     Applied {
         key: String,
         zero: ScalarValue,
@@ -1147,17 +1152,62 @@ fn setup_function(
     Ok((name.to_owned(), argument(module, function)?))
 }
 
-// Compiles one test module and its imports into planned tests. Records
-// override matches so callers can report unmatched references even if a
-// later compilation step fails. Each reference gets `None` for a match
-// (including unused declarations), or a reason for no match. The outer
-// `overrides` option stays `None` if compilation fails before this check finishes.
+// Planned tests or a compilation error for one module, plus override lookup results.
+// When lookup completes, `overrides` is `Some` even if a later step fails.
+// Each entry contains `None` for a matched declaration (used or unused), or
+// the reason it did not match. The outer `None` means lookup did not complete.
+struct ModuleOutcome {
+    overrides: Option<Vec<(OverrideRef, Option<UnresolvedReason>)>>,
+    result: Result<Vec<PlannedTest>>,
+}
+
+// A parsed test module with its test attributes stored separately and its
+// configured override references resolved.
+struct Annotated {
+    linked: LinkedSource,
+    module: naga::Module,
+    expectations: BTreeMap<String, (ExpressionNode, Span)>,
+    assignments: BTreeMap<String, Vec<Assignment>>,
+    resources: BTreeMap<String, Resources>,
+    resolved: Vec<(OverrideRef, Resolution)>,
+}
+
+// Compiles a test module and its imports, preserving completed override
+// lookup results even when test planning fails.
 fn compile_module(
     mut linked_module: Linked,
     module_name: &str,
     options: &CompileOptions,
-    overrides: &mut Option<Vec<(OverrideRef, Option<UnresolvedReason>)>>,
-) -> Result<Vec<PlannedTest>> {
+) -> ModuleOutcome {
+    let annotated = match annotate(&mut linked_module, options) {
+        Ok(annotated) => annotated,
+        Err(error) => {
+            return ModuleOutcome {
+                overrides: None,
+                result: Err(error),
+            };
+        }
+    };
+    let overrides = annotated
+        .resolved
+        .iter()
+        .map(|(reference, resolution)| {
+            let unresolved = match resolution {
+                Resolution::Unresolved(reason) => Some(*reason),
+                Resolution::Applied { .. } | Resolution::Unused => None,
+            };
+            (reference.clone(), unresolved)
+        })
+        .collect();
+    ModuleOutcome {
+        overrides: Some(overrides),
+        result: plan_module(&linked_module, annotated, module_name, options),
+    }
+}
+
+// Extracts test attributes before parsing the shader, then resolves configured
+// override references against the module and its imports.
+fn annotate(linked_module: &mut Linked, options: &CompileOptions) -> Result<Annotated> {
     let syntax = &mut linked_module.syntax;
     let roots = &linked_module.roots;
     let sources = &linked_module.sources;
@@ -1169,91 +1219,78 @@ fn compile_module(
             let name = function.ident.to_string();
             // The main module retains original names; imported functions are mangled.
             for attr in &function.attributes {
-                if let Attribute::Custom(custom) = attr.node()
-                    && [BUFFER, BUFFER_VIEW, SETUP].contains(&custom.name.as_str())
-                {
-                    let attribute = custom.name.as_str();
-                    ensure!(
-                        !roots.contains_key(&name) || name.starts_with("test_"),
-                        "{name}: @{attribute} is only allowed on test_ functions"
-                    );
-                    resources
-                        .entry(name.clone())
-                        .or_default()
-                        .record(
-                            attribute,
-                            custom.arguments.as_deref().unwrap_or_default(),
-                            attr.span(),
-                        )
-                        .map_err(|error| {
+                let Attribute::Custom(custom) = attr.node() else {
+                    continue;
+                };
+                let attribute = custom.name.as_str();
+                if !TEST_ATTRIBUTES.contains(&attribute) {
+                    continue;
+                }
+                // In this module, test attributes are allowed only on `test_` functions.
+                // Imported helpers can also carry these attributes; read and remove
+                // them without treating the helpers as tests of this module.
+                ensure!(
+                    !roots.contains_key(&name) || name.starts_with("test_"),
+                    "{name}: @{attribute} is only allowed on test_ functions"
+                );
+                let span = attr.span();
+                let args = custom.arguments.as_deref().unwrap_or_default();
+                match attribute {
+                    "expects" => {
+                        if args.len() != 1 {
+                            return Err(sources.attribute_error(
+                                &name,
+                                span,
+                                "@expects requires exactly one expression".into(),
+                            ));
+                        }
+                        if expectations
+                            .insert(name.clone(), (args[0].clone(), span))
+                            .is_some()
+                        {
+                            return Err(sources.attribute_error(
+                                &name,
+                                span,
+                                "duplicate @expects".into(),
+                            ));
+                        }
+                    }
+                    PIPELINE_OVERRIDE => {
+                        let (target, value) = assignment_arguments(args).map_err(|error| {
                             sources.attribute_error(
                                 &name,
-                                attr.span(),
-                                format!("@{attribute}: {error:#}"),
+                                span,
+                                format!("@{PIPELINE_OVERRIDE}: {error:#}"),
                             )
                         })?;
-                }
-                if let Attribute::Custom(custom) = attr.node()
-                    && custom.name == PIPELINE_OVERRIDE
-                {
-                    ensure!(
-                        !roots.contains_key(&name) || name.starts_with("test_"),
-                        "{name}: @{PIPELINE_OVERRIDE} is only allowed on test_ functions"
-                    );
-                    let span = attr.span();
-                    let (target, value) =
-                        assignment_arguments(custom.arguments.as_deref().unwrap_or_default())
+                        let assigned = assignments.entry(name.clone()).or_default();
+                        if assigned.iter().any(|a| a.target == target) {
+                            return Err(sources.attribute_error(
+                                &name,
+                                span,
+                                format!("@{PIPELINE_OVERRIDE} sets `{target}` a second time"),
+                            ));
+                        }
+                        assigned.push(Assignment {
+                            target,
+                            value,
+                            span,
+                        });
+                    }
+                    BUFFER | BUFFER_VIEW | SETUP => {
+                        resources
+                            .entry(name.clone())
+                            .or_default()
+                            .record(attribute, args, span)
                             .map_err(|error| {
                                 sources.attribute_error(
                                     &name,
                                     span,
-                                    format!("@{PIPELINE_OVERRIDE}: {error:#}"),
+                                    format!("@{attribute}: {error:#}"),
                                 )
                             })?;
-                    let assigned = assignments.entry(name.clone()).or_default();
-                    if assigned.iter().any(|a| a.target == target) {
-                        return Err(sources.attribute_error(
-                            &name,
-                            span,
-                            format!("@{PIPELINE_OVERRIDE} sets `{target}` a second time"),
-                        ));
                     }
-                    assigned.push(Assignment {
-                        target,
-                        value,
-                        span,
-                    });
-                }
-                if let Attribute::Custom(custom) = attr.node()
-                    && custom.name == "expects"
-                {
-                    ensure!(
-                        !roots.contains_key(&name) || name.starts_with("test_"),
-                        "{name}: @expects is only allowed on test_ functions"
-                    );
-                    // Imported annotated helpers may remain reachable. Consume
-                    // their metadata, but do not discover them as root tests.
-                    let args = custom.arguments.as_deref().unwrap_or_default();
-                    if args.len() != 1 {
-                        return Err(sources.attribute_error(
-                            &name,
-                            attr.span(),
-                            "@expects requires exactly one expression".into(),
-                        ));
-                    }
-                    expectation::check_expression(&args[0]).map_err(|error| {
-                        sources.attribute_error(&name, attr.span(), format!("@expects: {error:#}"))
-                    })?;
-                    if expectations
-                        .insert(name.clone(), (args[0].clone(), attr.span()))
-                        .is_some()
-                    {
-                        return Err(sources.attribute_error(
-                            &name,
-                            attr.span(),
-                            "duplicate @expects".into(),
-                        ));
-                    }
+                    _ => {}
                 }
             }
             function.attributes.retain(|a| {
@@ -1279,22 +1316,38 @@ fn compile_module(
         .flat_map(configured_overrides)
     {
         if resolved.iter().all(|(seen, _)| seen != reference) {
-            let resolution = resolve_override(&linked_module, &module, reference)?;
+            let resolution = resolve_override(linked_module, &module, reference)?;
             resolved.push((reference.clone(), resolution));
         }
     }
-    *overrides = Some(
-        resolved
-            .iter()
-            .map(|(reference, resolution)| {
-                let unresolved = match resolution {
-                    Resolution::Unresolved(reason) => Some(*reason),
-                    Resolution::Applied { .. } | Resolution::Unused => None,
-                };
-                (reference.clone(), unresolved)
-            })
-            .collect(),
-    );
+    Ok(Annotated {
+        linked,
+        module,
+        expectations,
+        assignments,
+        resources,
+        resolved,
+    })
+}
+
+// Builds and validates the test shader, then creates a planned test for each
+// test function and its applicable configurations.
+fn plan_module(
+    linked_module: &Linked,
+    annotated: Annotated,
+    module_name: &str,
+    options: &CompileOptions,
+) -> Result<Vec<PlannedTest>> {
+    let Annotated {
+        linked,
+        module,
+        expectations,
+        assignments,
+        resources,
+        resolved,
+    } = annotated;
+    let roots = &linked_module.roots;
+    let sources = &linked_module.sources;
 
     // Find the test storage variables. Group 0 belongs to the harness's
     // results, and each variable needs its own binding so `@buffer_view`

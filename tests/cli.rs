@@ -175,7 +175,7 @@ fn test_reports_failures_and_exits_nonzero() {
 }
 
 #[test]
-fn test_filters_by_name_without_the_package_root() {
+fn test_filters_by_a_relative_part_of_the_full_name() {
     let project = fixture();
     let output = niffer(
         project.path(),

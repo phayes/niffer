@@ -51,10 +51,12 @@ fn api_compiles_typed_expectations_without_a_repository_or_gpu() {
         fn test_array() -> array<u32, 5> { return array<u32, 5>(); }
         @expects(array(true, false)) fn test_bool_array() -> array<bool, 2> { return array<bool, 2>(); }
         @expects(array<i32, 3>()) fn test_zero_array() -> array<i32, 3> { return array<i32, 3>(); }
+        @expects(1 + 2) fn test_arithmetic() -> u32 { return 3u; }
+        @expects(abs(-1)) fn test_builtin() -> i32 { return 1i; }
     ",
     )
     .unwrap();
-    assert_eq!(plan.tests().len(), 12);
+    assert_eq!(plan.tests().len(), 14);
     let find = |name| {
         plan.tests()
             .iter()
@@ -100,7 +102,27 @@ fn api_compiles_typed_expectations_without_a_repository_or_gpu() {
         find("test_zero_array").expected().components,
         vec![S::I32(0); 3]
     );
+    // Expectations can calculate values with arithmetic and constant WGSL builtin calls.
+    assert_eq!(
+        find("test_arithmetic").expected().components,
+        vec![S::U32(3)]
+    );
+    assert_eq!(find("test_builtin").expected().components, vec![S::I32(1)]);
     assert!(plan.tests().iter().all(|t| !t.wgsl().contains("@expects")));
+}
+
+#[test]
+fn expectations_call_wgsl_builtins_even_when_the_shader_shadows_them() {
+    // In `@expects(abs(-1))`, `abs` means the WGSL builtin and yields 1.
+    // The test body calls the shader's own `abs` function, which adds 10.
+    let plan = compile(
+        "
+        fn abs(x: i32) -> i32 { return x + 10; }
+        @expects(abs(-1)) fn test_shadowed() -> i32 { return abs(-9); }
+    ",
+    )
+    .unwrap();
+    assert_eq!(plan.tests()[0].expected().components, vec![S::I32(1)]);
 }
 
 #[test]
@@ -115,9 +137,8 @@ fn invalid_expectations_and_signatures_fail_during_compilation() {
         "@expects(vec3u(1)) fn test_bad() -> vec2u { return vec2u(1); }",
         "@expects(1i) fn test_bad() -> u32 { return 1u; }",
         "@expects(4294967296) fn test_bad() -> u32 { return 1u; }",
-        "@expects(1 + 2) fn test_bad() -> u32 { return 3u; }",
-        "@expects(abs(-1)) fn test_bad() -> i32 { return 1i; }",
         "const value = 1u; @expects(value) fn test_bad() -> u32 { return 1u; }",
+        "fn one() -> u32 { return 1u; } @expects(one()) fn test_bad() -> u32 { return one(); }",
         "@expects(lane) fn test_bad(lane: u32) -> u32 { return lane; }",
         "fn test_bad(x: f32) -> bool { return true; }",
         "fn test_bad(x: u32, y: u32) -> bool { return true; }",
@@ -449,7 +470,10 @@ fn gpu_reports_values_and_isolates_private_and_workgroup_state() {
         .find(|o| o.id.function == "test_array_mismatch")
         .unwrap();
     assert_eq!(array.failures().len(), 1);
-    assert_eq!(array.failures()[0].component, Component::Array(4));
+    assert_eq!(
+        array.expected.shape.component(array.failures()[0].index),
+        Component::Array(4)
+    );
     assert_eq!(array.failures()[0].actual, S::U32(6));
     let bools = report
         .outcomes
@@ -459,8 +483,11 @@ fn gpu_reports_values_and_isolates_private_and_workgroup_state() {
     assert_eq!(bools.actual().unwrap()[0].components[1], S::Bool(false));
     assert_eq!(bools.failures().len(), 1);
     assert_eq!(
-        (bools.failures()[0].lane, &bools.failures()[0].component),
-        (2, &Component::Array(3))
+        (
+            bools.failures()[0].lane,
+            bools.expected.shape.component(bools.failures()[0].index)
+        ),
+        (2, Component::Array(3))
     );
     assert!(!report.is_success());
     let float = report
@@ -475,7 +502,7 @@ fn gpu_reports_values_and_isolates_private_and_workgroup_state() {
         .find(|o| o.id.function == "test_matrix")
         .unwrap();
     assert_eq!(
-        matrix.failures()[0].component,
+        matrix.expected.shape.component(matrix.failures()[0].index),
         Component::Matrix { column: 1, row: 1 }
     );
     assert_eq!(matrix.failures()[0].expected, S::F32(5.0));
@@ -498,7 +525,7 @@ fn label(outcome: &niffer::TestOutcome) -> &'static str {
         Status::Failed { .. } => "fail",
         Status::Errored { .. } => "error",
         Status::Skipped(SkipReason::Filtered) => "filtered",
-        Status::Skipped(SkipReason::DeviceLimit { .. }) => "limit",
+        Status::Skipped(SkipReason::DeviceLimit(_)) => "limit",
         Status::Skipped(SkipReason::MissingFeature(_)) => "feature",
     }
 }

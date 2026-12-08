@@ -61,10 +61,16 @@
 //! must match the return type and shape: `@expects(vec2u(4u))` expects two
 //! fours, while `@expects(4u)` expects a scalar. Matrix constructors list columns.
 //!
-//! Inside `@expects(...)`, use literals and scalar, vector, matrix, or array
-//! constructors. Named constants, arithmetic, and function calls are not
-//! supported. For a calculated expectation, compare inside the test and
-//! return a boolean with `@expects(true)`.
+//! Inside `@expects(...)`, use a WGSL constant expression: a value that can
+//! be calculated before the shader runs. You can use literals, scalar, vector,
+//! matrix, or array constructors, arithmetic such as `1u + 2u`, and WGSL builtins
+//! that support constant expressions, such as `abs(-1)`.
+//! The expression is evaluated on its own and cannot refer to shader declarations,
+//! including named constants, user functions, or test arguments such as `lane`.
+//! A builtin name always refers to the WGSL builtin, even if the shader declares
+//! a function with the same name. To check a value that depends on shader
+//! declarations or runtime calculations, compare inside the test and return
+//! a boolean with `@expects(true)`.
 //!
 //! Arrays let you check more than four values while keeping failures tied to
 //! individual elements:
@@ -321,9 +327,12 @@
 //! including their affected module names, are also grouped across modes.
 //! [`Runner::new`] returns a [`DeviceError`] if it cannot open a GPU.
 //!
-//! Each [`Failure`] identifies the lane, component, and expected and actual
-//! values. Indices start at zero; arrays report the element index, and matrices
-//! report column and row indices.
+//! Each [`Failure`] tells you which GPU lane returned a mismatched value,
+//! its index in [`Value::components`], and the expected and actual values.
+//! Lane and component indices start at zero. Matrix components are counted
+//! one column at a time. To display a vector or array index, or a matrix column
+//! and row, call `outcome.expected.shape.component(failure.index)`
+//! (see [`ValueShape::component`]).
 //! Counts refer to test/configuration pairs, not individual lanes.
 //!
 //! A successful report can be empty or fully skipped. Review which tests ran

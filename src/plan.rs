@@ -65,6 +65,13 @@ impl PlannedTest {
     pub fn workgroup_size(&self) -> u32 {
         self.workgroup_size
     }
+    /// Returns `true` if the test takes a lane index or a struct of GPU builtin
+    /// values and runs as a workgroup (a group of GPU lanes).
+    /// Returns `false` for a test with no arguments, which runs on one lane.
+    /// A workgroup test still returns `true` when its configured size is one.
+    pub fn is_workgroup(&self) -> bool {
+        self.lanes_key.is_some()
+    }
     /// Returns `true` if exceeding a GPU resource limit checked before execution
     /// should report an error, or `false` if it should skip the test.
     /// See [`Configuration::required`](crate::Configuration::required) for details.

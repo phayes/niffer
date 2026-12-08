@@ -174,7 +174,8 @@ impl Runner {
     ///
     /// # Example
     ///
-    /// Print each mismatch and error, and return whether no test failed or errored:
+    /// Print mismatches with their lane and component positions, and print execution
+    /// errors. Return `true` if no test failed or errored; skipped tests are allowed:
     ///
     /// ```no_run
     /// use niffer::{Runner, Status, TestPlan};
@@ -186,7 +187,8 @@ impl Runner {
     ///             Status::Failed { failures, .. } => {
     ///                 for failure in failures {
     ///                     eprintln!("{:?}, lane {}, {:?}: expected {}, received {}",
-    ///                         outcome.id, failure.lane, failure.component,
+    ///                         outcome.id, failure.lane,
+    ///                         outcome.expected.shape.component(failure.index),
     ///                         failure.expected, failure.actual);
     ///                 }
     ///             }
@@ -601,18 +603,14 @@ fn compute_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
 // Missing subgroups always skip the test. Exceeded limits skip optional
 // configurations and error on required configurations.
 fn preflight(test: &PlannedTest, limits: &wgpu::Limits, subgroups: bool) -> Option<Status> {
-    let diagnostic = match check_test(test, limits, subgroups).err()? {
+    Some(match check_test(test, limits, subgroups).err()? {
         LimitError::MissingSubgroups => {
-            return Some(Status::Skipped(SkipReason::MissingFeature(
-                "SUBGROUP".into(),
-            )));
+            Status::Skipped(SkipReason::MissingFeature("SUBGROUP".into()))
         }
-        exceeded => exceeded.to_string(),
-    };
-    Some(if test.is_required() {
-        Status::Errored { diagnostic }
-    } else {
-        Status::Skipped(SkipReason::DeviceLimit { diagnostic })
+        exceeded if test.is_required() => Status::Errored {
+            diagnostic: exceeded.to_string(),
+        },
+        exceeded => Status::Skipped(SkipReason::DeviceLimit(exceeded)),
     })
 }
 
@@ -785,13 +783,22 @@ mod tests {
         };
         assert!(diagnostic.contains("workgroup storage"), "{diagnostic}");
 
-        // The same test at an optional configuration is skipped, with the reason.
+        // Making the configuration optional turns the limit error into a skip.
+        // The skip reason identifies the same limit and displays the same message.
         test.required = false;
         assert_eq!(preflight(&test, &enough, false), None);
+        let Some(Status::Skipped(SkipReason::DeviceLimit(error))) = preflight(&test, &short, false)
+        else {
+            panic!("an optional test over a limit must be skipped");
+        };
         assert_eq!(
-            preflight(&test, &short, false),
-            Some(Status::Skipped(SkipReason::DeviceLimit { diagnostic }))
+            error,
+            LimitError::WorkgroupStorage {
+                required: 2080,
+                supported: 2079
+            }
         );
+        assert_eq!(error.to_string(), diagnostic);
 
         // Missing subgroup support skips the test whether or not it is required.
         test.enable_subgroups = true;

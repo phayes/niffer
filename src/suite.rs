@@ -144,9 +144,7 @@ impl CompiledSuite {
                     .tests()
                     .iter()
                     .zip(&report.outcomes)
-                    .filter(|(test, outcome)| {
-                        test.id().configuration != INVOCATION && outcome.actual().is_some()
-                    })
+                    .filter(|(test, outcome)| test.is_workgroup() && outcome.actual().is_some())
                     .map(|(test, _)| test.workgroup_size())
                     .collect();
                 ModeReport {
