@@ -28,6 +28,9 @@ pub struct PlannedTest {
     pub(crate) wgsl: Arc<str>,
     pub(crate) entry_point: String,
     pub(crate) constants: Vec<(String, f64)>,
+    // Generated override name that the runner sets to workgroup_size.
+    // None for single-invocation tests, whose shader specifies a size of 1.
+    pub(crate) lanes_key: Option<String>,
     // Fresh storage buffers for this test and its setup dispatches.
     pub(crate) buffers: Vec<TestBuffer>,
     // Setup dispatches in execution order.
@@ -77,7 +80,15 @@ impl PlannedTest {
     pub fn expected(&self) -> &Value {
         &self.expected
     }
-    /// Returns the compiled WGSL source, including generated compute entry points.
+    /// Returns the compiled WGSL, including entry points for tests and setup steps.
+    ///
+    /// Within a plan, tests from the same module share this source across all
+    /// configurations. Use [`Self::entry_point`] to select this test.
+    ///
+    /// Workgroup sizes are supplied separately through a generated `override`
+    /// with no default value. The runner sets it to [`Self::workgroup_size`].
+    /// This override is not included in [`Self::constants`], so those constants
+    /// alone are not enough to run a workgroup test outside the runner.
     pub fn wgsl(&self) -> &str {
         &self.wgsl
     }

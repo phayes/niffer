@@ -48,7 +48,8 @@ enum Command {
         #[command(flatten)]
         selection: Selection,
     },
-    /// Export compiled WGSL at required and optional sizes without a GPU.
+    /// Compile all required and optional sizes, then export WGSL without a GPU.
+    /// Writes one file per mode and test module.
     ExportWgsl {
         /// Output directory (created if needed). Matching files are overwritten;
         /// use a new or empty directory to avoid stale exports.

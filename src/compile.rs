@@ -11,10 +11,10 @@ use std::{
     sync::Arc,
 };
 use wesl::{
-    sourcemap::SourceMap,
+    sourcemap::{BasicSourceMap, SourceMap},
     syntax::{
         Attribute, DeclarationKind, Expression as WExpression, ExpressionNode, GlobalDeclaration,
-        ModulePath,
+        LiteralExpression, ModulePath, Span, TranslationUnit,
     },
 };
 
@@ -56,7 +56,8 @@ impl UnresolvedOverride {
     }
 }
 
-/// The first compilation problem found in a test module or its imports.
+/// A compilation error for a test module, which may come from an imported module.
+/// Only the first error found for each test module is reported.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("in test module {module}: {diagnostic}")]
 pub struct ModuleError {
@@ -64,6 +65,29 @@ pub struct ModuleError {
     pub module: String,
     /// Description of the compilation problem, including details from the compiler.
     pub diagnostic: String,
+    /// Where to look for the problem in the original WESL source, if known.
+    /// Attribute errors can point to the attribute. Shader errors point to
+    /// the start of the containing declaration, not the exact expression.
+    /// A missing `@expects` or an error in generated test code points to
+    /// the test declaration.
+    pub location: Option<SourceLocation>,
+}
+
+/// A source position associated with a [`ModuleError`].
+/// Line and column numbers refer to the original WESL source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceLocation {
+    /// Module containing the reported position, such as `mylib::math::div`.
+    /// For errors in imports, this differs from [`ModuleError::module`].
+    pub module: String,
+    /// File name or display label supplied by the source resolver, if available.
+    pub file: Option<String>,
+    /// Original name of the function or other declaration at this position.
+    pub declaration: String,
+    /// Line number in the source, starting at 1.
+    pub line: usize,
+    /// Column number, starting at 1 and counting Unicode characters rather than bytes.
+    pub column: usize,
 }
 
 /// An error from [`compile()`] that prevented creation of a test plan.
@@ -227,6 +251,9 @@ pub fn compile(input: &TestInput<'_>, options: &CompileOptions) -> Result<TestPl
             Err(error) => errors.push(ModuleError {
                 module,
                 diagnostic: format!("{error:#}"),
+                location: error
+                    .downcast_ref::<Located>()
+                    .map(|located| located.location.clone()),
             }),
         }
     }
@@ -298,6 +325,257 @@ struct Linked {
     // Override declarations in those modules, including unused declarations
     // omitted from the combined shader.
     overrides: Vec<DeclaredOverride>,
+    // Source information used to report errors in the original WESL modules.
+    sources: Sources,
+}
+
+// Connects declarations in the combined shader to their original WESL
+// modules, names, and source text for error reporting.
+struct Sources {
+    // wesl's record of renamed declarations and loaded module sources.
+    sourcemap: BasicSourceMap,
+    // Path of the test module, whose declarations keep their names.
+    root: ModulePath,
+}
+
+// A declaration's original name and module, including the module's source text.
+struct Origin<'a> {
+    module: ModulePath,
+    name: String,
+    source: &'a str,
+    // File name of the module, if its resolver provides one.
+    file: Option<String>,
+}
+
+// A compilation diagnostic with a position in the original WESL source.
+// Displaying it prints the diagnostic.
+#[derive(Debug, thiserror::Error)]
+#[error("{diagnostic}")]
+struct Located {
+    diagnostic: String,
+    location: SourceLocation,
+}
+
+impl Sources {
+    // Looks up a declaration by its name in the combined shader. Returns its
+    // original name and source module, or None if the source is unavailable.
+    fn origin(&self, linked: &str) -> Option<Origin<'_>> {
+        let (module, name) = match self.sourcemap.item(linked) {
+            Some(entry) => (entry.path.clone(), entry.name.clone()),
+            None => (self.root.clone(), linked.to_owned()),
+        };
+        Some(Origin {
+            source: self.sourcemap.source(&module)?,
+            file: self.sourcemap.display_name(&module).map(str::to_owned),
+            module,
+            name,
+        })
+    }
+
+    // Reports an attribute error using the function's linked name and the
+    // attribute's byte span in its original module. Includes the source and
+    // position when available; otherwise reports the name and message.
+    fn attribute_error(&self, linked: &str, span: Span, message: String) -> anyhow::Error {
+        let Some(origin) = self.origin(linked) else {
+            return anyhow::anyhow!("{linked}: {message}");
+        };
+        let diagnostic = wesl::error::Diagnostic::from(wesl::Error::Custom(message))
+            .with_module_path(origin.module.clone(), origin.file.clone())
+            .with_source(origin.source.to_owned())
+            .with_span(span)
+            .with_declaration(origin.name.clone())
+            .render_plain();
+        match origin.location(span.start) {
+            Some(location) => Located {
+                diagnostic,
+                location,
+            }
+            .into(),
+            None => anyhow::anyhow!("{diagnostic}"),
+        }
+    }
+}
+
+impl Origin<'_> {
+    // Converts a byte offset in the original module's source to a location.
+    // Returns None if the offset is out of bounds or splits a UTF-8 character.
+    fn location(&self, offset: usize) -> Option<SourceLocation> {
+        let before = self.source.get(..offset)?;
+        let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
+        Some(SourceLocation {
+            module: self.module.to_string(),
+            file: self.file.clone(),
+            declaration: self.name.clone(),
+            line: before.matches('\n').count() + 1,
+            column: before[line_start..].chars().count() + 1,
+        })
+    }
+}
+
+// The combined shader text and declaration positions used to trace errors.
+struct LinkedSource {
+    // Shader text before generated test entry points are appended.
+    text: String,
+    // Declarations in source order, with positions in both source versions.
+    declarations: Vec<LinkedDeclaration>,
+}
+
+// A top-level declaration in the combined shader and its original source span.
+struct LinkedDeclaration {
+    // Byte range in LinkedSource::text, excluding the end offset.
+    range: std::ops::Range<usize>,
+    // Name after linking, or None for unnamed declarations such as const_assert.
+    name: Option<String>,
+    // Byte span in the declaration's original WESL module.
+    span: Span,
+}
+
+impl LinkedSource {
+    // Formats the shader just like TranslationUnit::Display and records
+    // each declaration's byte range in the resulting text.
+    fn new(syntax: &TranslationUnit) -> Self {
+        let mut text = String::new();
+        for import in &syntax.imports {
+            writeln!(text, "{import}\n").unwrap();
+        }
+        if !syntax.global_directives.is_empty() {
+            let directives: Vec<_> = syntax
+                .global_directives
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            write!(text, "{}\n\n", directives.join("\n")).unwrap();
+        }
+        let mut declarations = Vec::new();
+        for declaration in &syntax.global_declarations {
+            let name = match declaration.node() {
+                GlobalDeclaration::Void => continue,
+                GlobalDeclaration::Declaration(d) => Some(d.ident.to_string()),
+                GlobalDeclaration::TypeAlias(t) => Some(t.ident.to_string()),
+                GlobalDeclaration::Struct(s) => Some(s.ident.to_string()),
+                GlobalDeclaration::Function(f) => Some(f.ident.to_string()),
+                GlobalDeclaration::ConstAssert(_) | GlobalDeclaration::Compound(_) => None,
+            };
+            if !declarations.is_empty() {
+                text.push_str("\n\n");
+            }
+            let start = text.len();
+            write!(text, "{declaration}").unwrap();
+            declarations.push(LinkedDeclaration {
+                range: start..text.len(),
+                name,
+                span: declaration.span(),
+            });
+        }
+        text.push('\n');
+        Self { text, declarations }
+    }
+}
+
+// Maps errors in generated WGSL back to declarations in the original WESL.
+struct SourceMapping<'a> {
+    // Combined shader text and its declaration positions.
+    linked: &'a LinkedSource,
+    // Original module sources and declaration names.
+    sources: &'a Sources,
+    // Function names and byte ranges in the original test module.
+    roots: &'a BTreeMap<String, std::ops::Range<usize>>,
+    // Generated test code, if appended after the shader and a newline.
+    harness: Option<&'a Harness>,
+}
+
+impl SourceMapping<'_> {
+    // Maps a generated WGSL byte offset to the start of its original
+    // declaration. Test and setup entry points map to the test declaration.
+    // Returns None when no original location can be found.
+    fn locate(&self, offset: usize) -> Option<SourceLocation> {
+        let linked = &self.linked.text;
+        if offset >= linked.len() {
+            let offset = offset.checked_sub(linked.len() + 1)?;
+            let entry = self
+                .harness?
+                .tests
+                .iter()
+                .find(|entry| entry.range.contains(&offset))?;
+            let start = self.roots.get(&entry.test)?.start;
+            return self.sources.origin(&entry.test)?.location(start);
+        }
+        let declaration = self
+            .linked
+            .declarations
+            .iter()
+            .find(|d| d.range.start <= offset && offset <= d.range.end)?;
+        // A `const_assert` has no name to find its module by.
+        self.sources
+            .origin(declaration.name.as_deref()?)?
+            .location(declaration.span.start)
+    }
+
+    // Adds an original WESL location to a compiler error when possible.
+    // First tries `span` in the generated WGSL, then the test associated with
+    // `entry_point`. If neither identifies a location, keeps only the message.
+    fn error(
+        &self,
+        span: Option<naga::Span>,
+        entry_point: Option<&str>,
+        rendered: String,
+    ) -> anyhow::Error {
+        let location = span
+            .and_then(|span| span.to_range())
+            .and_then(|range| self.locate(range.start))
+            .or_else(|| self.locate_entry_point(entry_point?));
+        located(location, rendered)
+    }
+
+    // Finds the test declaration for a generated test or setup entry point.
+    // Returns None if the name is unknown or the source location is unavailable.
+    fn locate_entry_point(&self, name: &str) -> Option<SourceLocation> {
+        let entry = self
+            .harness?
+            .tests
+            .iter()
+            .find(|entry| entry.entry_point == name || entry.setup.iter().any(|s| s == name))?;
+        test_location(self.sources, self.roots, &entry.test)
+    }
+}
+
+// Finds the start of the named test's declaration in the original WESL.
+// Returns None if its source or declaration position is unavailable.
+fn test_location(
+    sources: &Sources,
+    roots: &BTreeMap<String, std::ops::Range<usize>>,
+    test: &str,
+) -> Option<SourceLocation> {
+    sources.origin(test)?.location(roots.get(test)?.start)
+}
+
+// Reports a problem at the named test's declaration, such as a missing
+// `@expects`. Includes the source location when available.
+fn test_error(
+    sources: &Sources,
+    roots: &BTreeMap<String, std::ops::Range<usize>>,
+    test: &str,
+    message: String,
+) -> anyhow::Error {
+    located(test_location(sources, roots, test), message)
+}
+
+// Creates an error from `message`, prefixed with the declaration name and
+// source position when known. Also preserves that position for
+// `ModuleError::location`. Without a location, returns just the message.
+fn located(location: Option<SourceLocation>, message: String) -> anyhow::Error {
+    let Some(location) = location else {
+        return anyhow::anyhow!("{message}");
+    };
+    let file = location.file.as_deref().unwrap_or(&location.module);
+    Located {
+        diagnostic: format!(
+            "in `{}` of {} ({file}:{}:{})\n{message}",
+            location.declaration, location.module, location.line, location.column
+        ),
+        location,
+    }
+    .into()
 }
 
 // Connects an override's declaring module and original name to its name after linking.
@@ -316,12 +594,10 @@ fn link<R: wesl::resolver::Resolver>(
     let linked = compiler
         .compile_module(path)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let root = &linked
-        .modules
-        .first()
-        .context("missing root module")?
-        .syntax;
+    let root = linked.modules.first().context("missing root module")?;
+    let root_path = root.path.clone();
     let roots = root
+        .syntax
         .global_declarations
         .iter()
         .filter_map(|decl| {
@@ -335,7 +611,7 @@ fn link<R: wesl::resolver::Resolver>(
 
     // Linking renames imported declarations. Recover their original names
     // from the source map; declarations in the test module keep their names.
-    let sourcemap = linked.sourcemap.as_ref().context("missing source map")?;
+    let sourcemap = linked.sourcemap.context("missing source map")?;
     let mut overrides = Vec::new();
     for module in &linked.modules {
         for declaration in &module.syntax.global_declarations {
@@ -357,6 +633,10 @@ fn link<R: wesl::resolver::Resolver>(
         }
     }
     Ok(Linked {
+        sources: Sources {
+            sourcemap,
+            root: root_path,
+        },
         modules: linked.modules.iter().map(|m| m.path.clone()).collect(),
         syntax: linked.syntax,
         roots,
@@ -441,27 +721,32 @@ const TEST_ATTRIBUTES: [&str; 5] = ["expects", PIPELINE_OVERRIDE, BUFFER, BUFFER
 // The bind group test storage variables use; group 0 belongs to the harness.
 pub(super) const TEST_GROUP: u32 = 1;
 
-// A test's `@buffer`, `@buffer_view` and `@setup` attributes, in source order.
+// Buffer requirements and setup functions declared by a test's attributes.
+// Each list preserves source order and records attribute positions for errors.
 #[derive(Default)]
 struct Resources {
-    // Storage variable, word count and fill value from each `@buffer`.
-    buffers: Vec<(String, u32, u32)>,
-    // View variable and the `@buffer` variable whose buffer it shares, from
-    // each `@buffer_view`.
-    views: Vec<(String, String)>,
-    // Functions from `@setup`, in the order they run.
-    setup: Vec<String>,
+    // Each `@buffer`: variable name, size in 32-bit words, initial value
+    // for each word, and attribute position in the original source.
+    buffers: Vec<(String, u32, u32, Span)>,
+    // Each `@buffer_view`: view variable name, the `@buffer` variable whose
+    // memory it shares, and attribute position in the original source.
+    views: Vec<(String, String, Span)>,
+    // Each `@setup`: function name and attribute position in the original
+    // source. Functions run in this order before the test.
+    setup: Vec<(String, Span)>,
 }
 
 impl Resources {
-    // Records one `@buffer`, `@buffer_view` or `@setup` attribute with the
-    // given name and arguments. Other attribute names are ignored.
-    fn record(&mut self, attribute: &str, arguments: &[ExpressionNode]) -> Result<()> {
+    // Records a `@buffer`, `@buffer_view` or `@setup` attribute and its source
+    // position. Returns an error for invalid arguments; ignores other names.
+    // Referenced variables and functions are checked later.
+    fn record(&mut self, attribute: &str, arguments: &[ExpressionNode], span: Span) -> Result<()> {
         match (attribute, arguments) {
             (BUFFER, [variable, words, fill]) => self.buffers.push((
                 identifier(variable, "a storage variable")?,
                 u32_literal(words).context("the word count must be a u32 literal")?,
                 u32_literal(fill).context("the fill value must be a u32 literal")?,
+                span,
             )),
             (BUFFER, _) => {
                 bail!("expected three arguments: a storage variable, a word count and a fill value")
@@ -469,13 +754,14 @@ impl Resources {
             (BUFFER_VIEW, [view, variable]) => self.views.push((
                 identifier(view, "a storage variable")?,
                 identifier(variable, "a storage variable with a @buffer")?,
+                span,
             )),
             (BUFFER_VIEW, _) => {
                 bail!(
                     "expected two arguments: a storage variable and the variable whose buffer it shares"
                 )
             }
-            (SETUP, [function]) => self.setup.push(identifier(function, "a function")?),
+            (SETUP, [function]) => self.setup.push((identifier(function, "a function")?, span)),
             (SETUP, _) => bail!("expected one argument: the function to run"),
             _ => {}
         }
@@ -496,17 +782,16 @@ fn identifier(argument: &ExpressionNode, what: &str) -> Result<String> {
     Ok(name.ident.to_string())
 }
 
-// Returns the value of a `u32` literal such as `64u` or `0xffffffffu`.
+// Reads an unsigned or unsuffixed integer literal, such as 64u, 64, or
+// 0xffffffffu. Rejects values outside the u32 range and other expressions,
+// including negative numbers and literals with an i suffix.
 fn u32_literal(argument: &ExpressionNode) -> Result<u32> {
-    expectation::check_literal(argument)?;
-    let value = expectation::expected(
-        &naga::UniqueArena::new(),
-        &naga::TypeInner::Scalar(naga::Scalar::U32),
-        argument,
-    )?;
-    match value.components.as_slice() {
-        [ScalarValue::U32(v)] => Ok(*v),
-        _ => bail!("expected a u32 literal"),
+    match argument.node() {
+        WExpression::Literal(LiteralExpression::U32(value)) => Ok(*value),
+        WExpression::Literal(LiteralExpression::AbstractInt(value)) => {
+            u32::try_from(*value).with_context(|| format!("`{value}` does not fit in a u32"))
+        }
+        _ => bail!("found `{argument}`; write a literal such as `64u`"),
     }
 }
 
@@ -537,10 +822,9 @@ struct Assignment {
     target: String,
     // Literal value, checked against the override's type once it is resolved.
     value: ExpressionNode,
-    // Attribute location in the linked source, included in errors when
-    // resolving the pipeline override. Keeps diagnostics tied to the
-    // `@pipeline_override` attribute that supplied the assignment.
-    location: String,
+    // Byte span of the original @pipeline_override attribute, used to point
+    // errors at the assignment that caused them.
+    span: Span,
 }
 
 // Splits `@pipeline_override` arguments into the target's name and its value.
@@ -772,50 +1056,65 @@ fn argument(module: &naga::Module, function: &naga::Function) -> Result<Argument
     }
 }
 
-// Creates the buffers a test declares and maps each storage binding the test
-// gives a buffer to its index. `storage` maps each test storage variable to
-// its binding. Fails for a name that is not a storage variable, an empty
-// buffer, a variable given a buffer twice, or a view of a variable with no
-// `@buffer`.
+// Plans a test's buffers and assigns them to shader storage variables.
+// Returns buffer sizes and fill values, plus a map from binding numbers to
+// buffer indices. `storage` supplies each eligible variable's binding number.
+// Rejects unknown variables, empty buffers, repeated assignments, and views
+// without a matching `@buffer`. Calls `fail` with the offending attribute's
+// source span and an explanation. Does not allocate GPU memory.
 fn assign_buffers(
     declared: &Resources,
     storage: &BTreeMap<String, u32>,
+    fail: impl Fn(Span, String) -> anyhow::Error,
 ) -> Result<(Vec<TestBuffer>, BTreeMap<u32, usize>)> {
-    let binding_of = |variable: &str| {
-        storage
-            .get(variable)
-            .copied()
-            .with_context(|| format!("`{variable}` is not a @group({TEST_GROUP}) storage variable"))
+    let binding_of = |variable: &str, span: Span| {
+        storage.get(variable).copied().ok_or_else(|| {
+            fail(
+                span,
+                format!("`{variable}` is not a @group({TEST_GROUP}) storage variable"),
+            )
+        })
     };
+
+    // Plan a separate buffer for each `@buffer` variable.
     let mut buffers = Vec::new();
     let mut assigned = BTreeMap::new();
-    for (variable, words, fill) in &declared.buffers {
-        ensure!(*words > 0, "@{BUFFER}({variable}) needs at least one word");
-        ensure!(
-            assigned
-                .insert(binding_of(variable)?, buffers.len())
-                .is_none(),
-            "`{variable}` is given a buffer twice"
-        );
+    for (variable, words, fill, span) in &declared.buffers {
+        if *words == 0 {
+            return Err(fail(
+                *span,
+                format!("@{BUFFER}({variable}) needs at least one word"),
+            ));
+        }
+        if assigned
+            .insert(binding_of(variable, *span)?, buffers.len())
+            .is_some()
+        {
+            return Err(fail(*span, format!("`{variable}` is given a buffer twice")));
+        }
         buffers.push(TestBuffer {
             words: *words,
             fill: *fill,
         });
     }
-    for (view, variable) in &declared.views {
+
+    // A `@buffer_view` shares its named `@buffer`'s memory.
+    for (view, variable, span) in &declared.views {
         let source = declared
             .buffers
             .iter()
             .position(|(name, ..)| name == variable)
-            .with_context(|| {
-                format!(
-                    "@{BUFFER_VIEW}({view}, {variable}): `{variable}` has no @{BUFFER} in this test"
+            .ok_or_else(|| {
+                fail(
+                    *span,
+                    format!(
+                        "@{BUFFER_VIEW}({view}, {variable}): `{variable}` has no @{BUFFER} in this test"
+                    ),
                 )
             })?;
-        ensure!(
-            assigned.insert(binding_of(view)?, source).is_none(),
-            "`{view}` is given a buffer twice"
-        );
+        if assigned.insert(binding_of(view, *span)?, source).is_some() {
+            return Err(fail(*span, format!("`{view}` is given a buffer twice")));
+        }
     }
     Ok((buffers, assigned))
 }
@@ -861,7 +1160,8 @@ fn compile_module(
 ) -> Result<Vec<PlannedTest>> {
     let syntax = &mut linked_module.syntax;
     let roots = &linked_module.roots;
-    let mut expectations: BTreeMap<String, ExpressionNode> = BTreeMap::new();
+    let sources = &linked_module.sources;
+    let mut expectations: BTreeMap<String, (ExpressionNode, Span)> = BTreeMap::new();
     let mut assignments: BTreeMap<String, Vec<Assignment>> = BTreeMap::new();
     let mut resources: BTreeMap<String, Resources> = BTreeMap::new();
     for declaration in &mut syntax.global_declarations {
@@ -880,12 +1180,16 @@ fn compile_module(
                     resources
                         .entry(name.clone())
                         .or_default()
-                        .record(attribute, custom.arguments.as_deref().unwrap_or_default())
-                        .with_context(|| {
-                            format!(
-                                "{name}: @{attribute} at bytes {}..{}",
-                                attr.span().start,
-                                attr.span().end
+                        .record(
+                            attribute,
+                            custom.arguments.as_deref().unwrap_or_default(),
+                            attr.span(),
+                        )
+                        .map_err(|error| {
+                            sources.attribute_error(
+                                &name,
+                                attr.span(),
+                                format!("@{attribute}: {error:#}"),
                             )
                         })?;
                 }
@@ -896,21 +1200,28 @@ fn compile_module(
                         !roots.contains_key(&name) || name.starts_with("test_"),
                         "{name}: @{PIPELINE_OVERRIDE} is only allowed on test_ functions"
                     );
-                    let location = format!("bytes {}..{}", attr.span().start, attr.span().end);
+                    let span = attr.span();
                     let (target, value) =
                         assignment_arguments(custom.arguments.as_deref().unwrap_or_default())
-                            .with_context(|| {
-                                format!("{name}: @{PIPELINE_OVERRIDE} at {location}")
+                            .map_err(|error| {
+                                sources.attribute_error(
+                                    &name,
+                                    span,
+                                    format!("@{PIPELINE_OVERRIDE}: {error:#}"),
+                                )
                             })?;
                     let assigned = assignments.entry(name.clone()).or_default();
-                    ensure!(
-                        assigned.iter().all(|a| a.target != target),
-                        "{name}: @{PIPELINE_OVERRIDE} at {location} sets `{target}` a second time"
-                    );
+                    if assigned.iter().any(|a| a.target == target) {
+                        return Err(sources.attribute_error(
+                            &name,
+                            span,
+                            format!("@{PIPELINE_OVERRIDE} sets `{target}` a second time"),
+                        ));
+                    }
                     assigned.push(Assignment {
                         target,
                         value,
-                        location,
+                        span,
                     });
                 }
                 if let Attribute::Custom(custom) = attr.node()
@@ -923,23 +1234,26 @@ fn compile_module(
                     // Imported annotated helpers may remain reachable. Consume
                     // their metadata, but do not discover them as root tests.
                     let args = custom.arguments.as_deref().unwrap_or_default();
-                    ensure!(
-                        args.len() == 1,
-                        "{name}: @expects requires exactly one expression at bytes {}..{}",
-                        attr.span().start,
-                        attr.span().end
-                    );
-                    expectation::check_expression(&args[0]).with_context(|| {
-                        format!(
-                            "{name}: @expects at bytes {}..{}",
-                            attr.span().start,
-                            attr.span().end
-                        )
+                    if args.len() != 1 {
+                        return Err(sources.attribute_error(
+                            &name,
+                            attr.span(),
+                            "@expects requires exactly one expression".into(),
+                        ));
+                    }
+                    expectation::check_expression(&args[0]).map_err(|error| {
+                        sources.attribute_error(&name, attr.span(), format!("@expects: {error:#}"))
                     })?;
-                    ensure!(
-                        expectations.insert(name.clone(), args[0].clone()).is_none(),
-                        "{name}: duplicate @expects"
-                    );
+                    if expectations
+                        .insert(name.clone(), (args[0].clone(), attr.span()))
+                        .is_some()
+                    {
+                        return Err(sources.attribute_error(
+                            &name,
+                            attr.span(),
+                            "duplicate @expects".into(),
+                        ));
+                    }
                 }
             }
             function.attributes.retain(|a| {
@@ -947,8 +1261,16 @@ fn compile_module(
             });
         }
     }
-    let linked = syntax.to_string();
-    let module = parse(&linked)?;
+    let linked = LinkedSource::new(syntax);
+    let module = parse_mapped(
+        &linked.text,
+        &SourceMapping {
+            linked: &linked,
+            sources,
+            roots,
+            harness: None,
+        },
+    )?;
 
     // Look up each distinct configured reference once for this test module.
     let mut resolved: Vec<(OverrideRef, Resolution)> = Vec::new();
@@ -1013,41 +1335,59 @@ fn compile_module(
         else {
             continue;
         };
+        // Report an invalid signature or missing `@expects` at the test declaration.
+        let test_error = |message: String| test_error(sources, roots, name, message);
         let argument = argument(&module, function)
-            .with_context(|| format!("{name}: invalid test signature"))?;
+            .map_err(|error| test_error(format!("{name}: invalid test signature: {error:#}")))?;
         let result = function
             .result
             .as_ref()
-            .with_context(|| format!("{name}: test functions must return a result"))?;
+            .ok_or_else(|| test_error(format!("{name}: test functions must return a result")))?;
         let ty = &module.types[result.ty].inner;
-        expectation::shape(&module.types, ty)
-            .with_context(|| format!("{name}: unsupported test return type"))?;
-        let expression = expectations
+        expectation::shape(&module.types, ty).map_err(|error| {
+            test_error(format!("{name}: unsupported test return type: {error:#}"))
+        })?;
+        let (expression, expects_span) = expectations
             .get(name)
-            .with_context(|| format!("{name}: test functions require @expects(...)"))?;
-        let expected = expectation::expected(&module.types, ty, expression)
-            .with_context(|| format!("{name}: invalid expectation"))?;
+            .ok_or_else(|| test_error(format!("{name}: test functions require @expects(...)")))?;
+        let expected = expectation::expected(&module.types, ty, expression).map_err(|error| {
+            sources.attribute_error(
+                name,
+                *expects_span,
+                format!("@expects: invalid expectation: {error:#}"),
+            )
+        })?;
         let overrides = assignments
             .get(name)
             .map(Vec::as_slice)
             .unwrap_or_default()
             .iter()
             .map(|assignment| {
-                resolve_assignment(&module, assignment).with_context(|| {
-                    format!("{name}: @{PIPELINE_OVERRIDE} at {}", assignment.location)
+                resolve_assignment(&module, assignment).map_err(|error| {
+                    sources.attribute_error(
+                        name,
+                        assignment.span,
+                        format!("@{PIPELINE_OVERRIDE}: {error:#}"),
+                    )
                 })
             })
             .collect::<Result<_>>()?;
         let empty = Resources::default();
         let declared = resources.get(name).unwrap_or(&empty);
-        let (buffers, assigned) = assign_buffers(declared, &storage)
-            .with_context(|| format!("{name}: invalid storage buffers"))?;
+        let (buffers, assigned) = assign_buffers(declared, &storage, |span, message| {
+            sources.attribute_error(name, span, format!("invalid storage buffers: {message}"))
+        })?;
         let setup = declared
             .setup
             .iter()
-            .map(|setup| {
-                setup_function(&module, roots, setup)
-                    .with_context(|| format!("{name}: invalid @{SETUP}({setup})"))
+            .map(|(setup, span)| {
+                setup_function(&module, roots, setup).map_err(|error| {
+                    sources.attribute_error(
+                        name,
+                        *span,
+                        format!("invalid @{SETUP}({setup}): {error:#}"),
+                    )
+                })
             })
             .collect::<Result<_>>()?;
         cases.push(Case {
@@ -1071,59 +1411,87 @@ fn compile_module(
         !options.workgroups.is_empty() || cases.iter().all(|c| !c.argument.is_workgroup()),
         "workgroup tests require at least one configuration"
     );
+    // Build and validate a single shader shared by this module's tests and
+    // configurations. Workgroup sizes are supplied later as override values.
+    let harness = harness(&cases, &linked.text);
+    let wgsl: Arc<str> = format!("{}\n{}", linked.text, harness.source).into();
+    let mapping = SourceMapping {
+        linked: &linked,
+        sources,
+        roots,
+        harness: Some(&harness),
+    };
+    let module = parse_mapped(&wgsl, &mapping)?;
+    let info = validate_with_subgroups(&module, options.enable_subgroups).map_err(|error| {
+        let span = error.spans().next().map(|(span, _)| *span);
+        let entry_point = match error.as_inner() {
+            naga::valid::ValidationError::EntryPoint { name, .. } => Some(name.as_str()),
+            _ => None,
+        };
+        mapping.error(
+            span,
+            entry_point,
+            format!(
+                "Naga validation failed: {}",
+                error.emit_to_string_with_path(&wgsl, GENERATED_WGSL)
+            ),
+        )
+    })?;
+
     let mut tests = Vec::new();
     for (takes_lane, config) in std::iter::once((false, &options.invocation))
         .chain(options.workgroups.iter().map(|c| (true, c)))
     {
         let selected: Vec<_> = cases
             .iter()
-            .filter(|c| c.argument.is_workgroup() == takes_lane)
+            .zip(&harness.tests)
+            .filter(|(c, _)| c.argument.is_workgroup() == takes_lane)
             .collect();
         if selected.is_empty() {
             continue;
         }
-        let harness = harness(&selected, config.workgroup_size, &linked);
-        let wgsl: Arc<str> = format!("{linked}\n{harness}").into();
-        let module = parse(&wgsl)?;
-        let info = validate_with_subgroups(&module, options.enable_subgroups)?;
         let constants = configured_constants(config, &resolved)?;
-        for (index, case) in selected.iter().enumerate() {
+        let lanes_key = takes_lane.then(|| harness.lanes.clone());
+        for (case, entry) in selected {
             // Add the test's own override values to the configuration's.
             let mut test_constants = constants.clone();
+            let test_error = |message: String| test_error(sources, roots, &case.name, message);
             for (key, value) in &case.overrides {
-                ensure!(
-                    constants.iter().all(|(set, _)| set != key),
-                    "{}: @{PIPELINE_OVERRIDE} sets `{key}`, which configuration `{}` already sets",
-                    case.name,
-                    config.name
-                );
+                if constants.iter().any(|(set, _)| set == key) {
+                    return Err(test_error(format!(
+                        "{}: @{PIPELINE_OVERRIDE} sets `{key}`, which configuration `{}` already sets",
+                        case.name, config.name
+                    )));
+                }
                 test_constants.push((key.clone(), *value));
             }
-            let values = test_constants.iter().cloned().collect();
-            let specializing = || {
-                format!(
-                    "specializing {module_name}::{} [{}]",
+            let mut values: naga::back::PipelineConstants =
+                test_constants.iter().cloned().collect();
+            if let Some(key) = &lanes_key {
+                values.insert(key.clone(), f64::from(config.workgroup_size));
+            }
+            let specializing = |error: anyhow::Error| {
+                test_error(format!(
+                    "specializing {module_name}::{} [{}]: {error:#}",
                     case.name, config.name
-                )
+                ))
             };
 
             // Specialize the test's entry point and each setup step's. Each
             // runs as its own dispatch, so the largest workgroup storage
             // any of them uses is what the device must allow.
-            let entry_point = entry_point(index, &linked);
             let (bindings, mut workgroup_storage_bytes) =
-                specialize(&module, &info, &entry_point, &values, &case.assigned)
-                    .with_context(specializing)?;
+                specialize(&module, &info, &entry.entry_point, &values, &case.assigned)
+                    .map_err(specializing)?;
             let mut setup = Vec::new();
-            for (step, (function, _)) in case.setup.iter().enumerate() {
-                let step_entry_point = setup_entry_point(index, step, &linked);
+            for ((function, _), step_entry_point) in case.setup.iter().zip(&entry.setup) {
                 let (step_bindings, bytes) =
-                    specialize(&module, &info, &step_entry_point, &values, &case.assigned)
-                        .with_context(|| format!("setup function `{function}`"))
-                        .with_context(specializing)?;
+                    specialize(&module, &info, step_entry_point, &values, &case.assigned).map_err(
+                        |error| specializing(error.context(format!("setup function `{function}`"))),
+                    )?;
                 workgroup_storage_bytes = workgroup_storage_bytes.max(bytes);
                 setup.push(Step {
-                    entry_point: step_entry_point,
+                    entry_point: step_entry_point.clone(),
                     bindings: step_bindings,
                 });
             }
@@ -1140,8 +1508,9 @@ fn compile_module(
                 enable_subgroups: options.enable_subgroups,
                 expected: case.expected.clone(),
                 wgsl: wgsl.clone(),
-                entry_point,
+                entry_point: entry.entry_point.clone(),
                 constants: test_constants,
+                lanes_key: lanes_key.clone(),
                 buffers: case.buffers.clone(),
                 setup,
                 bindings,
@@ -1238,13 +1607,6 @@ fn prefix(linked: &str) -> String {
     }
     prefix
 }
-fn entry_point(index: usize, linked: &str) -> String {
-    format!("{}main_{index}", prefix(linked))
-}
-// Names the entry point for setup step `step` of the test at `index`.
-fn setup_entry_point(index: usize, step: usize, linked: &str) -> String {
-    format!("{}setup_{index}_{step}", prefix(linked))
-}
 
 // Returns the entry-point parameters that receive the lane, the argument to
 // pass to a function taking `argument`, and an expression for the lane index.
@@ -1268,23 +1630,69 @@ fn lane_parameters(argument: &Argument, p: &str) -> (String, String, String) {
     }
 }
 
-fn harness(cases: &[&Case], size: u32, linked: &str) -> String {
+// Generated WGSL entry points for running tests and recording their results.
+struct Harness {
+    // Test code to append to the combined shader.
+    source: String,
+    // Generated override name for the number of GPU lanes in a workgroup.
+    lanes: String,
+    // Test and setup entry points, in the same order as the input cases.
+    tests: Vec<HarnessEntry>,
+}
+
+// Generated entry points for one test and its setup steps.
+struct HarnessEntry {
+    // Test function name in the combined shader.
+    test: String,
+    // Name of the entry point that calls the test and stores its result.
+    entry_point: String,
+    // Names of setup entry points, in execution order.
+    setup: Vec<String>,
+    // Byte range covering these entry points in Harness::source.
+    range: std::ops::Range<usize>,
+}
+
+// Generates code to run each test and its setup steps and store test results.
+// Uses `linked` to avoid names already present in the shader.
+fn harness(cases: &[Case], linked: &str) -> Harness {
     let p = prefix(linked);
-    let mut source =
-        format!("@group(0) @binding(0) var<storage, read_write> {p}results: array<u32>;\n");
+    let lanes = format!("{p}lanes");
+    let mut source = format!(
+        "@group(0) @binding(0) var<storage, read_write> {p}results: array<u32>;\noverride {lanes}: u32;\n"
+    );
+    let mut tests = Vec::new();
     for (index, case) in cases.iter().enumerate() {
+        let mut entry = HarnessEntry {
+            test: case.name.clone(),
+            entry_point: format!("{p}main_{index}"),
+            setup: (0..case.setup.len())
+                .map(|step| format!("{p}setup_{index}_{step}"))
+                .collect(),
+            range: source.len()..source.len(),
+        };
+        // Each setup step uses the same number of GPU lanes as its test:
+        // the configured workgroup size, or one for a single-invocation test.
+        let size = if case.argument.is_workgroup() {
+            lanes.as_str()
+        } else {
+            "1"
+        };
         // Each setup function runs as its own dispatch before the test.
-        for (step, (function, argument)) in case.setup.iter().enumerate() {
+        for ((function, argument), step_entry_point) in case.setup.iter().zip(&entry.setup) {
             let (parameters, argument, _) = lane_parameters(argument, &p);
             writeln!(
                 source,
-                "@compute @workgroup_size({size}) fn {}({parameters}) {{\n{function}({argument});\n}}",
-                setup_entry_point(index, step, linked)
+                "@compute @workgroup_size({size}) fn {step_entry_point}({parameters}) {{\n{function}({argument});\n}}",
             )
             .unwrap();
         }
         let (parameters, argument, lane) = lane_parameters(&case.argument, &p);
-        writeln!(source, "@compute @workgroup_size({size}) fn {}({parameters}) {{\nlet {p}result = {}({argument});", entry_point(index, linked), case.name).unwrap();
+        writeln!(
+            source,
+            "@compute @workgroup_size({size}) fn {}({parameters}) {{\nlet {p}result = {}({argument});",
+            entry.entry_point, case.name
+        )
+        .unwrap();
         for (i, scalar) in case.expected.components.iter().enumerate() {
             let access = match case.expected.shape {
                 ValueShape::Scalar => format!("{p}result"),
@@ -1304,30 +1712,125 @@ fn harness(cases: &[&Case], size: u32, linked: &str) -> String {
             .unwrap();
         }
         source.push_str("}\n");
+        entry.range.end = source.len();
+        tests.push(entry);
     }
-    source
+    Harness {
+        source,
+        lanes,
+        tests,
+    }
 }
 
-/// Parses WGSL, returning an annotated source diagnostic on failure.
+// Source label for error excerpts from generated WGSL, not a file on disk.
+const GENERATED_WGSL: &str = "<generated WGSL>";
+
+/// Parses WGSL source into a module without validating it.
+/// Syntax errors include the parser's message and notes, but no source excerpt.
 pub(super) fn parse(source: &str) -> Result<naga::Module> {
-    naga::front::wgsl::parse_str(source)
-        .map_err(|e| anyhow::anyhow!("{}", e.emit_to_string(source)))
+    naga::front::wgsl::parse_str(source).map_err(|error| {
+        let notes: String = error.notes().map(|note| format!("; {note}")).collect();
+        anyhow::anyhow!("{}{notes}", error.message())
+    })
 }
+// Parses generated WGSL and reports syntax errors with a source excerpt.
+// Adds the original WESL declaration's location when it can be found.
+fn parse_mapped(source: &str, mapping: &SourceMapping<'_>) -> Result<naga::Module> {
+    naga::front::wgsl::parse_str(source).map_err(|error| {
+        let span = error.labels().next().map(|(span, _)| span);
+        mapping.error(
+            span,
+            None,
+            error.emit_to_string_with_path(source, GENERATED_WGSL),
+        )
+    })
+}
+
 /// Validates a parsed module without optional GPU capabilities.
 pub(super) fn validate(module: &naga::Module) -> Result<naga::valid::ModuleInfo> {
-    validate_with_subgroups(module, false)
+    validate_with_subgroups(module, false).context("Naga validation failed")
 }
 
+// Checks a parsed shader for validation errors, preserving their source spans.
+// Allows optional subgroup operations only when `subgroups` is true.
 fn validate_with_subgroups(
     module: &naga::Module,
     subgroups: bool,
-) -> Result<naga::valid::ModuleInfo> {
+) -> Result<naga::valid::ModuleInfo, Box<naga::WithSpan<naga::valid::ValidationError>>> {
     let capabilities = if subgroups {
         naga::valid::Capabilities::SUBGROUP
     } else {
         naga::valid::Capabilities::empty()
     };
-    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities)
-        .validate(module)
-        .context("Naga validation failed")
+    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities).validate(module)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wesl::resolver::VirtualResolver;
+
+    #[test]
+    fn linked_source_prints_like_the_translation_unit() {
+        let mut resolver = VirtualResolver::new();
+        resolver.add_module(
+            "package::lib".parse().unwrap(),
+            "struct Pair { a: u32, b: u32 }
+            public fn sum(p: Pair) -> u32 { return p.a + p.b; }"
+                .into(),
+        );
+        resolver.add_module(
+            "package::root".parse().unwrap(),
+            "import package::lib::{Pair, sum};
+            diagnostic(off, derivative_uniformity);
+            const_assert 1 < 2;
+            override SIZE: u32 = 4u;
+            @expects(3u) @pipeline_override(SIZE, 8u)
+            fn test_sum() -> u32 { return sum(Pair(1u, 2u)); }"
+                .into(),
+        );
+        let compiler = wesl::Compiler::new_with_resolver(
+            wesl::CompileOptions {
+                keep_main: true,
+                ..Default::default()
+            },
+            &resolver,
+        );
+        let mut linked = link(&compiler, &"package::root".parse().unwrap()).unwrap();
+        for declaration in &mut linked.syntax.global_declarations {
+            if let GlobalDeclaration::Function(function) = declaration.node_mut() {
+                function
+                    .attributes
+                    .retain(|a| !matches!(a.node(), Attribute::Custom(_)));
+            }
+        }
+
+        let printed = LinkedSource::new(&linked.syntax);
+        assert_eq!(printed.text, linked.syntax.to_string());
+        // Keep a directive in the fixture to check the spacing after directives.
+        assert!(!linked.syntax.global_directives.is_empty());
+        let declarations: Vec<_> = linked
+            .syntax
+            .global_declarations
+            .iter()
+            .filter(|d| !matches!(d.node(), GlobalDeclaration::Void))
+            .collect();
+        assert_eq!(printed.declarations.len(), declarations.len());
+        for (recorded, declaration) in printed.declarations.iter().zip(declarations) {
+            assert_eq!(
+                &printed.text[recorded.range.clone()],
+                declaration.to_string()
+            );
+            assert_eq!(recorded.span, declaration.span());
+        }
+        let names: Vec<_> = printed
+            .declarations
+            .iter()
+            .map(|d| d.name.as_deref())
+            .collect();
+        assert!(
+            names.contains(&None) && names.contains(&Some("test_sum")),
+            "{names:?}"
+        );
+    }
 }

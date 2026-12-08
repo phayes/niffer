@@ -328,10 +328,15 @@ impl Runner {
     // applying the test's override values. Report resource creation or
     // validation failures before submitting the test to the GPU.
     fn prepare(&self, module: &wgpu::ShaderModule, test: &PlannedTest) -> Result<Prepared> {
+        let lanes = test
+            .lanes_key
+            .as_deref()
+            .map(|key| (key, f64::from(test.workgroup_size)));
         let constants: Vec<_> = test
             .constants
             .iter()
             .map(|(key, value)| (key.as_str(), *value))
+            .chain(lanes)
             .collect();
         let size = test.result_bytes();
 

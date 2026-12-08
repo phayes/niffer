@@ -23,23 +23,27 @@ pub struct ExportError {
 ///
 /// # Output layout
 ///
-/// Files are saved under `dir` as
-/// `<mode>/<module path>.<configuration>.wgsl`, with `::` in module paths
-/// replaced by directory separators. For example, `package::math::div` with
-/// configuration `workgroup_size=8` in mode `default` is saved as
-/// `default/package/math/div.workgroup_size=8.wgsl`.
+/// Each mode and test module has one file under `dir`, shared by all test
+/// configurations and workgroup sizes. Module paths become directories:
+/// `package::math::div` in mode `default` produces
+/// `default/package/math/div.wgsl`.
 ///
-/// - Tests in the same mode, module, and configuration share one file.
-/// - Each file includes compute entry points for its tests and setup steps.
-/// - Pipeline override values, buffer allocation settings, and setup execution
-///   order are not saved alongside the shader code.
+/// Files include the shader code and entry points that run tests and setup
+/// steps. To run an exported workgroup test, supply its size through the
+/// generated `override`, which has no default value.
+///
+/// The export does not include configured override values, workgroup sizes,
+/// buffer allocation settings, or setup execution order. These must be
+/// supplied separately when running the shader outside niffer.
 ///
 /// # Destination
 ///
-/// Missing directories are created and matching files are overwritten. Use a
-/// new or empty output directory to avoid keeping files from earlier exports.
-/// Avoid path separators in mode and configuration labels, which become part
-/// of the file paths.
+/// Missing directories are created. Existing files at the output paths are
+/// overwritten; other files are left in place. Use a new or empty directory
+/// to avoid mixing this export with older files.
+///
+/// Use mode labels without path separators, since each label becomes a directory
+/// name. If multiple plans produce the same output path, only the first is written.
 ///
 /// # Errors
 ///
@@ -50,9 +54,7 @@ pub fn write_wgsl(dir: &Path, plans: &[(Mode, TestPlan)]) -> Result<usize, Expor
         for test in plan.tests() {
             let id = test.id();
             let module = id.module.replace("::", "/");
-            let target = dir
-                .join(&mode.name)
-                .join(format!("{module}.{}.wgsl", id.configuration));
+            let target = dir.join(&mode.name).join(format!("{module}.wgsl"));
             if !written.insert(target.clone()) {
                 continue;
             }

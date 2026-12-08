@@ -238,7 +238,8 @@ fn a_problem_shared_by_several_modules_is_displayed_once() {
         error.to_string(),
         format!(
             "in test modules package::a, package::b: {shared}\n\
-             in test module package::own: test_own: test functions require @expects(...)"
+             in test module package::own: in `test_own` of package::own (package::own:1:1)\n\
+             test_own: test functions require @expects(...)"
         )
     );
 }
@@ -299,6 +300,63 @@ fn configurations_are_explicit_and_specialized_before_execution() {
     );
     options.workgroups.clear();
     assert!(compile_with(source, &options).is_err());
+}
+
+// Creates a configuration for each requested workgroup size and sets the
+// fixture's SIZE override to that size.
+fn sized_options(sizes: &[u32]) -> CompileOptions {
+    CompileOptions {
+        workgroups: sizes
+            .iter()
+            .map(|&size| {
+                let mut c = Configuration::new(format!("size={size}"), size);
+                c.size_overrides = vec!["package::tests::SIZE".parse().unwrap()];
+                c
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+// Includes a single-invocation test and a workgroup test that counts active
+// GPU lanes. The workgroup test passes when the count matches SIZE.
+const LANE_COUNT_SOURCE: &str = "override SIZE: u32; var<workgroup> count: atomic<u32>;
+    @expects(true) fn test_single() -> bool { return true; }
+    @expects(true) fn test_count(lane: u32) -> bool {
+        atomicAdd(&count, 1u);
+        workgroupBarrier();
+        return atomicLoad(&count) == SIZE;
+    }";
+
+#[test]
+fn every_size_of_a_module_shares_one_shader() {
+    let plan = compile_with(LANE_COUNT_SOURCE, &sized_options(&[1, 3, 8])).unwrap();
+    assert_eq!(plan.tests().len(), 4);
+    let shader = plan.tests()[0].wgsl();
+    for test in plan.tests() {
+        assert!(
+            std::ptr::eq(test.wgsl(), shader),
+            "{}",
+            test.id().configuration
+        );
+    }
+    // Only the single-invocation test has a fixed size in the shader.
+    // Configured workgroup sizes are supplied through an override.
+    assert_eq!(shader.matches("@workgroup_size(1)").count(), 1, "{shader}");
+    for size in [3, 8] {
+        assert!(
+            !shader.contains(&format!("@workgroup_size({size})")),
+            "{shader}"
+        );
+    }
+}
+
+#[test]
+fn gpu_runs_one_shader_at_each_lane_count() {
+    let plan = compile_with(LANE_COUNT_SOURCE, &sized_options(&[1, 3, 8])).unwrap();
+    let report = niffer::Runner::new().unwrap().run(&plan);
+    assert_eq!(report.passed(), 4, "{report:#?}");
+    assert!(report.is_success());
 }
 
 #[test]
@@ -680,6 +738,103 @@ fn invalid_storage_buffers_and_setup_fail_with_their_reason() {
         assert!(
             error.diagnostic.contains(reason),
             "expected `{reason}` for {source}, got: {}",
+            error.diagnostic
+        );
+    }
+}
+
+#[test]
+fn buffer_word_counts_are_non_negative_integer_literals() {
+    let source = |words: &str| {
+        format!(
+            "@group(1) @binding(0) var<storage, read_write> b: array<u32>;
+            @buffer(b, {words}, 0u) @expects(0u) fn test_x() -> u32 {{ return b[0]; }}"
+        )
+    };
+    for (words, count) in [("64u", 64u64), ("64", 64), ("0xffffffffu", 0xffff_ffff)] {
+        let plan = compile(&source(words)).unwrap();
+        assert_eq!(
+            plan.tests()[0].storage_buffer_bytes(),
+            vec![count * 4],
+            "{words}"
+        );
+    }
+    for words in ["-1", "1.0", "4294967296"] {
+        let error = module_error(compile(&source(words)).unwrap_err());
+        assert!(
+            error
+                .diagnostic
+                .contains("the word count must be a u32 literal"),
+            "{words}: {}",
+            error.diagnostic
+        );
+    }
+}
+
+#[test]
+fn errors_found_after_parsing_report_their_attribute_or_test() {
+    let atomic = "@group(1) @binding(0) var<storage, read_write> b: array<atomic<u32>>;";
+    for (source, line, column, reason) in [
+        // Invalid expectations, setup functions, and buffers identify the attribute.
+        (
+            "fn helper() {}\n@expects(1i) fn test_x() -> u32 { return 1u; }".to_owned(),
+            2,
+            1,
+            "invalid expectation",
+        ),
+        (
+            "@expects(0u)\n  @setup(missing) fn test_x() -> u32 { return 0u; }".to_owned(),
+            2,
+            3,
+            "not a function declared in this test module",
+        ),
+        (
+            format!(
+                "{atomic}\n@expects(0u) @buffer(b, 0u, 0u) fn test_x() -> u32 {{ return atomicLoad(&b[0]); }}"
+            ),
+            2,
+            14,
+            "needs at least one word",
+        ),
+        // A missing `@expects` points to the test declaration.
+        (
+            "\n\nfn test_x() -> u32 { return 1u; }".to_owned(),
+            3,
+            1,
+            "test functions require @expects(...)",
+        ),
+        // `dpdx` is not allowed in compute shaders. Even without an exact
+        // error position, the diagnostic should identify the test declaration.
+        (
+            "@expects(0.0) fn test_x() -> f32 { return dpdx(1.0); }".to_owned(),
+            1,
+            1,
+            "is invalid",
+        ),
+    ] {
+        let error = module_error(compile(&source).unwrap_err());
+        let location = error
+            .location
+            .unwrap_or_else(|| panic!("no location for {source}: {}", error.diagnostic));
+        assert_eq!(
+            (
+                location.module.as_str(),
+                location.declaration.as_str(),
+                location.line,
+                location.column
+            ),
+            ("package::tests", "test_x", line, column),
+            "{source}"
+        );
+        assert!(
+            error.diagnostic.contains(reason),
+            "expected `{reason}` for {source}, got: {}",
+            error.diagnostic
+        );
+        // Diagnostics must not use the ambiguous default source label `wgsl`.
+        assert!(
+            !error.diagnostic.contains("─ wgsl:"),
+            "{}",
             error.diagnostic
         );
     }
@@ -1195,4 +1350,112 @@ fn gpu_applies_overrides_declared_by_the_test_module() {
     let report = niffer::Runner::new().unwrap().run(&plan);
     assert_eq!(report.passed(), 2, "{report:#?}");
     assert!(report.is_success());
+}
+
+// Writes (relative path, source) fixtures to a temporary directory and compiles
+// its .test.wesl files. Other files can be imported through the mylib module.
+// Expects exactly one module error and returns it with the directory handle.
+fn file_error(files: &[(&str, &str)]) -> (tempfile::TempDir, niffer::ModuleError) {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, source) in files {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    }
+    let tests = niffer::TestFiles::scan(&[dir.path()], ".test.wesl").unwrap();
+    let modules = tests.modules();
+    let mut router = wesl::resolver::Router::new();
+    router.mount_resolver(
+        "mylib".parse().unwrap(),
+        wesl::resolver::FileResolver::new(dir.path()),
+    );
+    router.mount_resolver(niffer::TestFiles::ROOT.parse().unwrap(), tests);
+    let input = TestInput {
+        resolver: &router,
+        modules,
+    };
+    let error = module_error(niffer::compile(&input, &CompileOptions::default()).unwrap_err());
+    (dir, error)
+}
+
+// Extracts the final file name from a location that must include a UTF-8 file path.
+fn file_name(location: &niffer::SourceLocation) -> &str {
+    let file = location.file.as_deref().expect("file name");
+    std::path::Path::new(file)
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+}
+
+#[test]
+fn type_error_reports_the_test_file_declaration_and_line() {
+    let (_dir, error) = file_error(&[(
+        "probe.test.wesl",
+        "// A test whose body does not type-check.\n\n\
+         @expects(1u) fn test_bad() -> u32 {\n    return 1.0;\n}\n",
+    )]);
+    let location = error.location.expect("location");
+    assert_eq!(
+        (location.module.as_str(), file_name(&location)),
+        ("package::probe", "probe.test.wesl")
+    );
+    assert_eq!(
+        (location.declaration.as_str(), location.line),
+        ("test_bad", 3)
+    );
+    assert!(
+        error.diagnostic.contains("probe.test.wesl:3:1") && error.diagnostic.contains("test_bad"),
+        "{}",
+        error.diagnostic
+    );
+}
+
+#[test]
+fn error_in_an_imported_function_reports_the_library_file() {
+    let (_dir, error) = file_error(&[
+        (
+            "math.wesl",
+            "// Library helpers.\npublic fn broken() -> u32 {\n    return 1.0;\n}\n",
+        ),
+        (
+            "probe.test.wesl",
+            "import mylib::math::broken;\n@expects(1u) fn test_ok() -> u32 { return broken(); }\n",
+        ),
+    ]);
+    let location = error.location.expect("location");
+    assert_eq!(
+        (location.module.as_str(), file_name(&location)),
+        ("mylib::math", "math.wesl")
+    );
+    assert_eq!(
+        (location.declaration.as_str(), location.line),
+        ("broken", 2)
+    );
+}
+
+#[test]
+fn wrong_arity_buffer_reports_the_attribute_position() {
+    let (_dir, error) = file_error(&[(
+        "probe.test.wesl",
+        "@group(1) @binding(0) var<storage, read_write> t: array<u32>;\n\
+         @expects(0u)\n    @buffer(t, 4u)\nfn test_x() -> u32 { return t[0]; }\n",
+    )]);
+    let location = error.location.expect("location");
+    assert_eq!(file_name(&location), "probe.test.wesl");
+    assert_eq!(
+        (
+            location.declaration.as_str(),
+            location.line,
+            location.column
+        ),
+        ("test_x", 3, 5)
+    );
+    let position = format!("{}:3:5", location.file.as_deref().unwrap());
+    assert!(
+        error.diagnostic.contains(&position)
+            && error.diagnostic.contains("expected three arguments"),
+        "{}",
+        error.diagnostic
+    );
 }

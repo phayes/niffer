@@ -343,7 +343,9 @@ mod report;
 mod suite;
 mod text;
 
-pub use compile::{CompileError, ModuleError, UnresolvedOverride, UnresolvedReason, compile};
+pub use compile::{
+    CompileError, ModuleError, SourceLocation, UnresolvedOverride, UnresolvedReason, compile,
+};
 pub use discover::{ScanError, TestFiles};
 pub use export::{ExportError, write_wgsl};
 pub use filter::Filter;

@@ -640,8 +640,10 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "modes plain, extra: in test module package::tests: \
+             in `test_always` of package::tests (package::tests:1:1)\n\
              test_always: test functions require @expects(...)\n\
              mode extra: in test module package::gated: \
+             in `test_gated` of package::gated (package::gated:2:14)\n\
              test_gated: test functions require @expects(...)"
         );
     }

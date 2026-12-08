@@ -116,31 +116,38 @@ fn unknown_modes_and_bad_config_paths_are_errors() {
 }
 
 #[test]
-fn export_writes_each_mode_module_and_configuration() {
+fn export_writes_one_file_per_mode_and_module() {
     let project = fixture();
     let out = project.path().join("wgsl");
     let output = niffer(project.path(), &["export-wgsl", out.to_str().unwrap()]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
-        stdout(&output).starts_with("Wrote 10 WGSL file(s)"),
+        stdout(&output).starts_with("Wrote 4 WGSL file(s)"),
         "{}",
         stdout(&output)
     );
 
     let read = |path: &str| fs::read_to_string(out.join(path)).unwrap();
-    assert!(read("plain/package/lanes.workgroup_size=3.wgsl").contains("@compute"));
-    // Optional sizes are exported alongside required ones.
-    assert!(read("plain/package/lanes.workgroup_size=64.wgsl").contains("@compute"));
+    let lanes = read("plain/package/lanes.wgsl");
+    assert!(lanes.contains("@compute"), "{lanes}");
+    // Required and optional sizes share one file. Their values must not be
+    // fixed in the shader's workgroup_size attributes.
+    for size in [3, 8, 64] {
+        assert!(
+            !lanes.contains(&format!("@workgroup_size({size})")),
+            "{lanes}"
+        );
+    }
     // Only the wide mode enables the `wide` flag and includes test_wide_only.
-    assert!(!read("plain/package/math/div.invocation.wgsl").contains("test_wide_only"));
-    assert!(read("wide/package/math/div.invocation.wgsl").contains("test_wide_only"));
+    assert!(!read("plain/package/math/div.wgsl").contains("test_wide_only"));
+    assert!(read("wide/package/math/div.wgsl").contains("test_wide_only"));
     let files: Vec<PathBuf> = walkdir::WalkDir::new(&out)
         .into_iter()
         .map(|e| e.unwrap())
         .filter(|e| e.file_type().is_file())
         .map(|e| e.into_path())
         .collect();
-    assert_eq!(files.len(), 10);
+    assert_eq!(files.len(), 4);
 }
 
 // The tests below need a GPU adapter.
@@ -236,8 +243,7 @@ fn check_and_export_include_array_tests_and_setup_entry_points() {
     let out = project.path().join("wgsl");
     let output = niffer(project.path(), &["export-wgsl", out.to_str().unwrap()]);
     assert!(output.status.success(), "{}", stderr(&output));
-    let shader =
-        fs::read_to_string(out.join("plain/package/storage.workgroup_size=3.wgsl")).unwrap();
+    let shader = fs::read_to_string(out.join("plain/package/storage.wgsl")).unwrap();
     assert_eq!(shader.matches("@compute").count(), 3);
     assert!(shader.contains("@group(1)"), "{shader}");
     assert!(!shader.contains("@buffer") && !shader.contains("@setup"));

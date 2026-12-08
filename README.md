@@ -168,9 +168,14 @@ Use `niffer export-wgsl out/` to inspect shaders or check them with another
 shader compiler. Exporting creates missing directories and overwrites matching
 files. Use a new or empty output directory to avoid stale files.
 
-Exported files contain shader source, including setup entry points. Pipeline
-override values, buffer allocation settings, and setup execution order are not
-saved alongside it.
+Each mode and test module gets one file, shared by all workgroup sizes. For
+example, module `package::math::div` in mode `default` is saved as
+`default/package/math/div.wgsl`. Files include the shader code and entry points
+for tests and setup steps. To run an exported workgroup test, supply its size
+through the generated `override`, which has no default value. The export does
+not include configured override values, workgroup sizes, buffer allocation
+settings, or setup execution order; supply these separately when running the
+shader outside niffer.
 
 ### Select a GPU
 
