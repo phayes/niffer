@@ -12,27 +12,14 @@
 //!
 //! # Choose an API
 //!
-//! - [`compile()`] and [`Runner`] compile and execute a single test plan.
-//! - [`Suite`] tests combinations of feature flags and workgroup sizes.
-//! - [`TestFiles`] finds test files on disk and makes them available to the
-//!   compiler. Enable the `files` feature to use it.
-//! - [`write_report`] formats suite results; [`write_test_report`] formats one plan.
-//!
-//! # Crate features
-//!
-//! Compilation, plan inspection, WGSL export, and test filtering work without
-//! a GPU and are available with any feature selection. Enable these Cargo
-//! features for additional functionality:
-//!
-//! - `gpu` (enabled by default): execute tests with `Runner` or
-//!   `CompiledSuite::run`, and format suite results with `write_report`.
-//!   Set `default-features = false` in your dependency declaration if you only
-//!   need to compile or inspect tests and want to omit the GPU dependencies.
-//! - `files`: find test files on disk with `TestFiles` and resolve their source
-//!   code during compilation.
-//! - `config`: load project settings from `wesl.toml` and `niffer.toml` with
-//!   `config::Project`. Also enables `files`.
-//! - `cli`: build the `niffer` command-line tool. Also enables `config` and `gpu`.
+//! - Use [`compile()`] to prepare shader tests and [`Runner`] to run them on a GPU.
+//! - Use [`Suite`] to test several combinations of WESL conditional flags and
+//!   workgroup sizes (the number of GPU lanes running together).
+//! - Use [`TestFiles`] to find and read test files on disk.
+//! - Use [`config::Project`] to load source locations and test settings from
+//!   `wesl.toml` and `niffer.toml`.
+//! - Use [`write_report`] to display results for a suite, or [`write_test_report`]
+//!   for a single compiled test plan.
 //!
 //! # Writing shader tests
 //!
@@ -262,14 +249,9 @@
 //! It compiles one plan, opens a GPU, and checks the returned report.
 //!
 //! ```no_run
-//! # #[cfg(feature = "gpu")]
 //! use niffer::{compile, CompileOptions, Runner, TestInput};
-//! # #[cfg(feature = "gpu")]
 //! use niffer::wesl::resolver::VirtualResolver;
 //!
-//! # #[cfg(not(feature = "gpu"))]
-//! # fn main() {}
-//! # #[cfg(feature = "gpu")]
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let mut resolver = VirtualResolver::new();
 //! let module = "package::arithmetic".parse()?;
@@ -299,11 +281,10 @@
 //!
 //! ## Read files and test multiple configurations
 //!
-//! Enable `files` and follow the [`TestFiles`] example to find test files and
-//! connect their imports to library sources. The example uses a WESL router
-//! to associate import names with source locations. To load project settings
-//! from configuration files, as the CLI does, enable `config` and use
-//! `config::Project`.
+//! Follow the [`TestFiles`] example to read tests from disk and let them import
+//! functions from your shader library. Use [`config::Project`] to read source
+//! locations and test settings from `wesl.toml` and `niffer.toml`, so your Rust
+//! code can use the same settings as the command-line tool.
 //!
 //! Use [`Suite::compile`] to prepare tests for several modes (combinations of
 //! feature flags) and workgroup sizes, then [`CompiledSuite::run`] to execute
@@ -347,14 +328,11 @@
 //! appear in the report at all.
 
 mod compile;
-#[cfg(feature = "config")]
 pub mod config;
-#[cfg(feature = "files")]
 mod discover;
 mod expectation;
 mod export;
 mod filter;
-#[cfg(feature = "gpu")]
 mod gpu;
 mod input;
 mod plan;
@@ -363,11 +341,9 @@ mod suite;
 mod text;
 
 pub use compile::{CompileError, ModuleError, compile};
-#[cfg(feature = "files")]
 pub use discover::{ScanError, TestFiles};
 pub use export::{ExportError, write_wgsl};
 pub use filter::Filter;
-#[cfg(feature = "gpu")]
 pub use gpu::{DeviceError, LimitError, Runner};
 pub use input::{CompileOptions, Configuration, TestInput};
 pub use plan::{PlannedTest, TestId, TestPlan};
@@ -375,9 +351,7 @@ pub use report::{
     Component, Failure, ScalarValue, SkipReason, Status, TestOutcome, TestReport, Value, ValueShape,
 };
 pub use suite::{CompiledSuite, Mode, SizeOverride, SizeOverrideError, Suite, SuiteError};
-#[cfg(feature = "gpu")]
 pub use suite::{ModeReport, SuiteReport};
-#[cfg(feature = "gpu")]
 pub use text::write_report;
 pub use text::write_test_report;
 /// The WESL compiler used by niffer. Use this re-export for resolver and module
@@ -385,5 +359,4 @@ pub use text::write_test_report;
 pub use wesl;
 /// The GPU API used by niffer. Use this re-export to create a compatible device
 /// for [`Runner::from_device`].
-#[cfg(feature = "gpu")]
 pub use wgpu;

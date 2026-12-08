@@ -1,6 +1,4 @@
-#[cfg(feature = "gpu")]
-use crate::PlannedTest;
-use crate::TestId;
+use crate::{PlannedTest, TestId};
 use std::fmt;
 
 /// One scalar in a shader result or expectation.
@@ -223,7 +221,6 @@ impl TestReport {
 }
 
 /// Pairs `status` with the identity and expectation of `test`.
-#[cfg(feature = "gpu")]
 pub(crate) fn outcome(test: &PlannedTest, status: Status) -> TestOutcome {
     TestOutcome {
         id: test.id.clone(),
@@ -234,7 +231,6 @@ pub(crate) fn outcome(test: &PlannedTest, status: Status) -> TestOutcome {
 
 /// Compares GPU result words with the test expectation, preserving every mismatch.
 /// Panics if the readback length does not match the planned result size.
-#[cfg(feature = "gpu")]
 pub(crate) fn evaluate(test: &PlannedTest, slots: &[u32]) -> Status {
     assert_eq!(
         slots.len(),
@@ -286,7 +282,7 @@ pub(crate) fn evaluate(test: &PlannedTest, slots: &[u32]) -> Status {
     }
 }
 
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{CompileOptions, TestInput, compile};

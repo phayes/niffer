@@ -1,6 +1,7 @@
-use niffer::{CompileOptions, Configuration, ScalarValue as S, TestInput, ValueShape, wesl};
-#[cfg(feature = "gpu")]
-use niffer::{Component, SkipReason, Status};
+use niffer::{
+    CompileOptions, Component, Configuration, ScalarValue as S, SkipReason, Status, TestInput,
+    ValueShape, wesl,
+};
 use wesl::resolver::VirtualResolver;
 
 fn compile(source: &str) -> Result<niffer::TestPlan, niffer::CompileError> {
@@ -360,7 +361,6 @@ fn plan_retains_original_function_ranges_and_rejects_ambiguous_inputs() {
     }
 }
 
-#[cfg(feature = "gpu")]
 #[test]
 fn gpu_reports_values_and_isolates_private_and_workgroup_state() {
     let source = "var<private> private_state: u32;
@@ -433,7 +433,6 @@ fn gpu_reports_values_and_isolates_private_and_workgroup_state() {
 }
 
 // Labels each status or skip reason for concise assertions.
-#[cfg(feature = "gpu")]
 fn label(outcome: &niffer::TestOutcome) -> &'static str {
     match &outcome.status {
         Status::Passed { .. } => "pass",
@@ -447,7 +446,6 @@ fn label(outcome: &niffer::TestOutcome) -> &'static str {
 
 // Requests the default device limits so assertions do not depend on the
 // adapter's maximums: 256 lanes per workgroup and 128 MiB per storage binding.
-#[cfg(feature = "gpu")]
 fn default_limit_runner() -> niffer::Runner {
     use niffer::wgpu;
     pollster::block_on(async {
@@ -459,7 +457,6 @@ fn default_limit_runner() -> niffer::Runner {
     })
 }
 
-#[cfg(feature = "gpu")]
 #[test]
 fn gpu_reports_one_outcome_per_test_when_some_cannot_run() {
     let source = "@group(1) @binding(0) var<storage, read_write> table: array<u32>;
@@ -524,7 +521,6 @@ fn gpu_reports_one_outcome_per_test_when_some_cannot_run() {
     assert!(diagnostic.contains("storage buffer"), "{diagnostic}");
 }
 
-#[cfg(feature = "gpu")]
 #[test]
 fn gpu_rejecting_one_pipeline_leaves_other_tests_running() {
     // Eight test buffers plus the result buffer exceed the device's default
@@ -561,7 +557,6 @@ fn gpu_rejecting_one_pipeline_leaves_other_tests_running() {
     assert_eq!(labels, ["pass", "error", "pass"], "{report:#?}");
 }
 
-#[cfg(feature = "gpu")]
 #[test]
 fn gpu_storage_buffers_are_filled_fresh_and_shared_with_setup_steps() {
     let source = "@group(1) @binding(0) var<storage, read_write> table: array<atomic<u32>>;
@@ -900,7 +895,6 @@ fn modules_without_tests_are_listed_only_when_allowed() {
     assert!(plan.modules_without_tests().is_empty());
 }
 
-#[cfg(feature = "gpu")]
 #[test]
 fn gpu_applies_each_tests_override_values() {
     let source = format!(

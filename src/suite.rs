@@ -1,6 +1,7 @@
-use crate::{CompileError, CompileOptions, Configuration, TestInput, TestPlan, compile};
-#[cfg(feature = "gpu")]
-use crate::{Filter, Runner, TestReport};
+use crate::{
+    CompileError, CompileOptions, Configuration, Filter, Runner, TestInput, TestPlan, TestReport,
+    compile,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use wesl::{Mangler, syntax::ModulePath};
 
@@ -118,12 +119,8 @@ pub enum SizeOverrideError {
 /// without treating known resource limits on smaller GPUs as errors.
 ///
 /// ```no_run
-/// # #[cfg(feature = "gpu")]
 /// use niffer::{Filter, Runner, Suite, TestInput, wesl::resolver::VirtualResolver};
 ///
-/// # #[cfg(not(feature = "gpu"))]
-/// # fn main() {}
-/// # #[cfg(feature = "gpu")]
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let mut resolver = VirtualResolver::new();
 /// resolver.add_module("package::lanes".parse()?,
@@ -198,7 +195,6 @@ impl CompiledSuite {
     /// details of each status.
     ///
     /// Check [`SuiteReport::is_success`] for failures and errors.
-    #[cfg(feature = "gpu")]
     pub fn run(&self, runner: &Runner, filter: &Filter) -> SuiteReport {
         let modes = self
             .plans
@@ -229,7 +225,6 @@ impl CompiledSuite {
 }
 
 /// One mode's results in a [`SuiteReport`].
-#[cfg(feature = "gpu")]
 #[derive(Clone, Debug)]
 pub struct ModeReport {
     /// Label from [`Mode::name`].
@@ -245,7 +240,6 @@ pub struct ModeReport {
 ///
 /// Review the skips as well as the pass count: skipped tests have not been
 /// checked on this GPU.
-#[cfg(feature = "gpu")]
 #[derive(Clone, Debug, Default)]
 pub struct SuiteReport {
     /// GPU adapter information, if available from the runner.
@@ -254,7 +248,6 @@ pub struct SuiteReport {
     pub modes: Vec<ModeReport>,
 }
 
-#[cfg(feature = "gpu")]
 impl SuiteReport {
     /// Counts passing test/configuration pairs across all modes.
     pub fn passed(&self) -> usize {

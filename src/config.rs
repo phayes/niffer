@@ -1,8 +1,8 @@
-//! Load project settings for discovering, compiling, and running shader tests.
+//! Load source locations and shader test settings from `wesl.toml` and
+//! `niffer.toml`.
 //!
-//! Available with the `config` feature, also enabled by `cli`. Use
-//! [`Project::discover`] to find a project from the current directory, or
-//! [`Project::load`] when you already know its location.
+//! Use [`Project::discover`] to search a starting directory and its parents for
+//! a project, or [`Project::load`] to read settings from a directory you specify.
 //!
 //! # Project files and defaults
 //!

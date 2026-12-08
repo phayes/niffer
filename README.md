@@ -8,11 +8,10 @@ different workgroup sizes and feature combinations.
 
 ### Install
 
-Install from this checkout with the `cli` feature. niffer is not published on
-crates.io.
+Install from this checkout. niffer is not published on crates.io.
 
 ```sh
-cargo install --path . --features cli
+cargo install --path .
 ```
 
 ### Create a project
@@ -252,19 +251,10 @@ See the [Examples](https://github.com/phayes/niffer/tree/master/examples) direct
 
 niffer also comes with a rust API for using niffer within your own rust projects. 
 
-Compiling tests needs no GPU. Choose the parts you need with Cargo features:
-
-| Feature | Default | Adds |
-| --- | --- | --- |
-| `gpu` | yes | Running tests on a GPU (`Runner`, `CompiledSuite::run`, `write_report`) |
-| `files` | no | Discovering test files on disk (`TestFiles`) |
-| `config` | no | Loading `wesl.toml` and `niffer.toml` (`config::Project`); enables `files` |
-| `cli` | no | The `niffer` command; enables `config` and `gpu` |
-
-To compile tests without building the GPU stack, disable default features.
+Compiling tests needs no GPU; only running them does.
 
 Until niffer is released to crates.io, you can access these docs with:
 
 ```bash
-cargo doc --all-features --open
+cargo doc --open
 ```

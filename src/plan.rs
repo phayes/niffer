@@ -23,9 +23,6 @@ pub struct PlannedTest {
     pub(crate) workgroup_size: u32,
     pub(crate) required: bool,
     pub(crate) workgroup_storage_bytes: u64,
-    // The GPU runner uses the fields marked `allow(dead_code)`;
-    // they may be unused when the `gpu` feature is disabled.
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) enable_subgroups: bool,
     pub(crate) expected: Value,
     pub(crate) wgsl: Arc<str>,
@@ -34,21 +31,17 @@ pub struct PlannedTest {
     // Fresh storage buffers for this test and its setup dispatches.
     pub(crate) buffers: Vec<TestBuffer>,
     // Setup dispatches in execution order.
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) setup: Vec<Step>,
     // Group 1 bindings paired with indices into `buffers`.
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) bindings: Vec<(u32, usize)>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct TestBuffer {
     pub(crate) words: u32,
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fill: u32,
 }
 
-#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub(crate) struct Step {
     pub(crate) entry_point: String,
@@ -108,12 +101,10 @@ impl PlannedTest {
             .collect()
     }
     // Total result words: one 32-bit word per returned component per lane.
-    #[cfg(feature = "gpu")]
     pub(crate) fn slots(&self) -> usize {
         self.workgroup_size as usize * self.expected.components.len()
     }
     // Bytes needed for all lanes' results, with four bytes per component.
-    #[cfg(feature = "gpu")]
     pub(crate) fn result_bytes(&self) -> u64 {
         u64::from(self.workgroup_size) * self.expected.components.len() as u64 * 4
     }
