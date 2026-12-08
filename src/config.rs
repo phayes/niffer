@@ -93,9 +93,17 @@
 //! size_overrides = ["mylib::context::WORKGROUP_SIZE"]
 //! ```
 //!
-//! Use the full path of the declaring module and override name. The value is
-//! `1` for tests with no arguments. An override absent from a compiled shader
-//! is ignored. Leave this list empty if your library needs no size overrides.
+//! A shader `override` is a constant you can set for each test run. Name it
+//! using the module that declares it, followed by `::` and its name. For a
+//! declaration in a test file, use its test module path, such as
+//! `package::math::div::SIZE`. The constant must have type `u32`, `i32`, or
+//! `f32` and accept the lane count without loss. Tests with no arguments use `1`.
+//!
+//! Tests that do not use the constant are unaffected. Each entry must match
+//! a declaration in a test module or its imports in at least one selected
+//! mode, even if unused. Otherwise compilation fails: check the path, name,
+//! and any `@if` conditions on the declaration. Leave the list empty if no
+//! shader constants need to follow the lane count.
 //!
 //! For a value specific to one test, use `@pipeline_override(NAME, value)` in
 //! its WESL source. A test cannot set an override that its configuration already sets.
@@ -132,7 +140,7 @@
 //! Check [`SuiteReport::is_success`](crate::SuiteReport::is_success) on the
 //! returned report for test failures and execution errors.
 
-use crate::{Mode, ScanError, SizeOverride, SizeOverrideError, Suite, TestFiles};
+use crate::{Mode, OverrideRef, OverrideRefError, ScanError, Suite, TestFiles};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -197,10 +205,11 @@ pub enum ConfigError {
         /// Parser diagnostic explaining why the import name is invalid.
         reason: String,
     },
-    /// An entry in `size_overrides` has a missing or invalid module path.
-    /// Use a path such as `mylib::context::WORKGROUP_SIZE`.
+    /// An entry in `size_overrides` is missing its module path or constant name,
+    /// or has an invalid module path. Include the declaring module and constant
+    /// name, as in `mylib::context::WORKGROUP_SIZE`.
     #[error(transparent)]
-    SizeOverride(#[from] SizeOverrideError),
+    SizeOverride(#[from] OverrideRefError),
 }
 
 /// File name for niffer test settings.
@@ -338,7 +347,7 @@ impl Project {
             .workgroups
             .size_overrides
             .iter()
-            .map(|path| path.parse::<SizeOverride>())
+            .map(|path| path.parse::<OverrideRef>())
             .collect::<Result<_, _>>()?;
         if !config.modes.is_empty() {
             suite.modes = config

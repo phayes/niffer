@@ -1,5 +1,82 @@
-use std::collections::BTreeMap;
+use crate::ScalarValue;
+use std::{collections::BTreeMap, fmt};
 use wesl::{resolver::Resolver, syntax::ModulePath};
+
+/// Identifies a shader `override`: a constant whose value can be set for a test run.
+///
+/// Supply the module that declares the constant and its name in that module.
+/// For example, use `mylib::context::WORKGROUP_SIZE` for a library constant,
+/// or `package::math::SIZE` for one declared in the test module `package::math`.
+/// A module that merely imports the constant is not its declaring module.
+///
+/// ```
+/// use niffer::OverrideRef;
+///
+/// let size: OverrideRef = "mylib::context::WORKGROUP_SIZE".parse()?;
+/// assert_eq!(size.name, "WORKGROUP_SIZE");
+/// assert_eq!(size.to_string(), "mylib::context::WORKGROUP_SIZE");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct OverrideRef {
+    /// Module where the `override` is declared, such as `mylib::context`.
+    pub module: ModulePath,
+    /// Name following `override` in the shader source, such as `WORKGROUP_SIZE`.
+    pub name: String,
+}
+
+impl fmt::Display for OverrideRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}::{}", self.module, self.name)
+    }
+}
+
+impl std::str::FromStr for OverrideRef {
+    type Err = OverrideRefError;
+
+    /// Reads the declaring module and constant name from a string such as
+    /// `mylib::context::WORKGROUP_SIZE`. Both parts are required, separated by
+    /// `::`, and the module path must be valid WESL syntax. Compilation checks
+    /// whether the named shader constant exists.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (module, name) = s
+            .rsplit_once("::")
+            .ok_or_else(|| OverrideRefError::MissingModule(s.to_owned()))?;
+        if name.is_empty() {
+            return Err(OverrideRefError::MissingName(s.to_owned()));
+        }
+        Ok(Self {
+            module: module
+                .parse()
+                .map_err(|e| OverrideRefError::InvalidModule {
+                    input: s.to_owned(),
+                    reason: format!("{e}"),
+                })?,
+            name: name.to_owned(),
+        })
+    }
+}
+
+/// A missing or invalid part of a shader constant reference ([`OverrideRef`]).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum OverrideRefError {
+    /// The input has no `::` separator. Include the declaring module, as in
+    /// `mylib::context::WORKGROUP_SIZE`. Contains the original input string.
+    #[error("override `{0}` needs a module path, as in `package::NAME`")]
+    MissingModule(String),
+    /// The constant name is missing after the final `::`. Add the name from
+    /// the shader's `override` declaration. Contains the original input string.
+    #[error("override `{0}` needs a name after the module path")]
+    MissingName(String),
+    /// The module path before the final `::` is not valid WESL syntax.
+    #[error("override `{input}`: {reason}")]
+    InvalidModule {
+        /// Original string passed to the parser.
+        input: String,
+        /// Explanation of what is invalid in the module path.
+        reason: String,
+    },
+}
 
 /// Selects the modules to search for tests and provides access to their source code.
 /// Pass this to [`compile()`](crate::compile()) to prepare the tests for execution.
@@ -11,13 +88,19 @@ pub struct TestInput<'a> {
     pub modules: Vec<ModulePath>,
 }
 
-/// Settings for one test run: a label, a lane count, and shader override values.
+/// Settings for one test run: a report label, the number of GPU lanes, and
+/// values for shader `override` constants.
+///
+/// This example sets `WORKGROUP_SIZE` to the lane count (8) and `CAPACITY`
+/// to a fixed value (64). Each reference names the module declaring the constant.
 ///
 /// ```
-/// use niffer::Configuration;
+/// use niffer::{Configuration, ScalarValue};
 ///
 /// let mut config = Configuration::new("eight lanes", 8);
-/// config.constants.insert("SIZE".into(), 8.0);
+/// config.size_overrides.push("mylib::context::WORKGROUP_SIZE".parse()?);
+/// config.overrides.push(("mylib::table::CAPACITY".parse()?, ScalarValue::U32(64)));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Clone, Debug)]
 pub struct Configuration {
@@ -25,10 +108,21 @@ pub struct Configuration {
     pub name: String,
     /// Number of lanes along the X axis. Must be at least one.
     pub workgroup_size: u32,
-    /// Shader override values, keyed by their linked WGSL name or numeric `@id`.
-    /// Values must be finite. Keys absent from the shader are ignored. Set
-    /// size-dependent overrides here; changing `workgroup_size` does not set them.
-    pub constants: BTreeMap<String, f64>,
+    /// Shader constants to set, paired with their values. Use the same type as
+    /// the shader declaration: for example, [`ScalarValue::U32`] for `u32`.
+    /// Floating-point values must be finite. List each override at most once
+    /// across this field and [`Self::size_overrides`].
+    ///
+    /// Tests that do not use a constant are unaffected. Each reference must
+    /// match a declaration in a test module or its imports, even if unused.
+    /// Otherwise compilation fails, unless
+    /// [`CompileOptions::allow_unresolved_overrides`] is enabled.
+    pub overrides: Vec<(OverrideRef, ScalarValue)>,
+    /// Shader constants to set to the lane count in [`Self::workgroup_size`].
+    /// Each must be declared as `u32`, `i32`, or `f32`; compilation fails if
+    /// the lane count cannot be converted to that type without loss.
+    /// The uniqueness and matching requirements of [`Self::overrides`] also apply.
+    pub size_overrides: Vec<OverrideRef>,
     /// Controls what happens when a test needs more GPU resources than the device allows.
     /// For limits checked before execution, `true` reports
     /// [`Status::Errored`](crate::Status::Errored), while `false` reports
@@ -47,7 +141,8 @@ impl Configuration {
         Self {
             name: name.into(),
             workgroup_size,
-            constants: BTreeMap::new(),
+            overrides: Vec::new(),
+            size_overrides: Vec::new(),
             required: true,
         }
     }
@@ -87,6 +182,15 @@ pub struct CompileOptions {
     /// When testing several flag combinations, use that list to check that each module
     /// has tests in at least one combination.
     pub allow_modules_without_tests: bool,
+    /// Allows configured overrides to have no matching declaration in the
+    /// test modules or their imports. Defaults to `false`: unmatched references
+    /// cause [`CompileError::UnresolvedOverrides`](crate::CompileError::UnresolvedOverrides).
+    ///
+    /// Enable this when compiling several feature flag combinations that may
+    /// disable different overrides with `@if`. Then use
+    /// [`TestPlan::unresolved_overrides`](crate::TestPlan::unresolved_overrides)
+    /// to check that each reference matches in at least one combination.
+    pub allow_unresolved_overrides: bool,
 }
 
 impl Default for CompileOptions {
@@ -97,6 +201,7 @@ impl Default for CompileOptions {
             features: BTreeMap::new(),
             enable_subgroups: false,
             allow_modules_without_tests: false,
+            allow_unresolved_overrides: false,
         }
     }
 }

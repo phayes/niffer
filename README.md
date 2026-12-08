@@ -239,7 +239,9 @@ subgroups = true
 
 To keep a shader override equal to the current workgroup size, add
 `size_overrides = ["mylib::context::WORKGROUP_SIZE"]` under `[workgroups]`, using
-the path of your override. It is set to `1` for tests with no arguments.
+the path of the module that declares your override, followed by its name. It is
+set to `1` for tests with no arguments. An entry that matches no override in any
+test file is reported as an error.
 
 The crate's `config` module documents all settings and defaults.
 

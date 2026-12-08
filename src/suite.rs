@@ -1,9 +1,8 @@
 use crate::{
-    CompileError, CompileOptions, Configuration, Filter, Runner, TestInput, TestPlan, TestReport,
-    compile,
+    CompileError, CompileOptions, Configuration, Filter, OverrideRef, Runner, TestInput, TestPlan,
+    TestReport, UnresolvedOverride, UnresolvedReason, compile,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use wesl::{Mangler, syntax::ModulePath};
 
 /// Required lane counts used by the default suite.
 const DEFAULT_SIZES: &[u32] = &[1, 2, 3, 7, 8, 31, 32, 64, 127, 128, 255, 256];
@@ -45,71 +44,6 @@ impl Mode {
     }
 }
 
-/// A shader override whose value should match the number of lanes in a test.
-/// A [`Suite`] sets it for each configuration, for example to keep a library's
-/// `WORKGROUP_SIZE` override in sync with the actual workgroup size.
-///
-/// ```
-/// use niffer::SizeOverride;
-///
-/// let size: SizeOverride = "package::context::WORKGROUP_SIZE".parse()?;
-/// assert_eq!(size.name, "WORKGROUP_SIZE");
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SizeOverride {
-    /// Path of the module declaring the override, for example `mylib::context`.
-    pub module: ModulePath,
-    /// Override name as written in its declaring module.
-    pub name: String,
-}
-
-impl SizeOverride {
-    /// Returns the linked shader name to use as a key in
-    /// [`Configuration::constants`].
-    pub fn key(&self) -> String {
-        wesl::mangler::EscapeMangler.mangle(&self.module, &self.name)
-    }
-}
-
-impl std::str::FromStr for SizeOverride {
-    type Err = SizeOverrideError;
-
-    /// Parses an override path such as `mylib::context::WORKGROUP_SIZE`.
-    /// The module path is required; a bare override name is rejected.
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (module, name) = s
-            .rsplit_once("::")
-            .ok_or_else(|| SizeOverrideError::MissingModule(s.to_owned()))?;
-        Ok(Self {
-            module: module
-                .parse()
-                .map_err(|e| SizeOverrideError::InvalidModule {
-                    input: s.to_owned(),
-                    reason: format!("{e}"),
-                })?,
-            name: name.to_owned(),
-        })
-    }
-}
-
-/// A missing or invalid module path in a [`SizeOverride`] string.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum SizeOverrideError {
-    /// The supplied string has no `::` separator. Include the declaring module,
-    /// for example `mylib::context::WORKGROUP_SIZE`, instead of just `WORKGROUP_SIZE`.
-    #[error("size override `{0}` needs a module path, as in `package::NAME`")]
-    MissingModule(String),
-    /// The part before the final `::` cannot be parsed as a WESL module path.
-    #[error("size override `{input}`: {reason}")]
-    InvalidModule {
-        /// Complete override path supplied by the caller.
-        input: String,
-        /// Parser diagnostic explaining why the module path is invalid.
-        reason: String,
-    },
-}
-
 /// Settings for testing shaders with several combinations of feature flags
 /// (modes) and workgroup sizes.
 ///
@@ -149,10 +83,15 @@ pub struct Suite {
     /// limit checked before execution skips the test. Other GPU errors still
     /// count as errors.
     pub optional_sizes: Vec<u32>,
-    /// Shader overrides to set to each configuration's lane count, or `1`
-    /// for tests with no arguments. An override is ignored when it is absent
-    /// from the compiled shader.
-    pub size_overrides: Vec<SizeOverride>,
+    /// Shader constants to set to the lane count, or `1` for tests with no
+    /// arguments. Name each by its declaring module and override name.
+    /// Each must have type `u32`, `i32`, or `f32` and accept the configured sizes
+    /// without loss. Duplicate references are rejected.
+    ///
+    /// Tests that do not use a constant are unaffected. Each reference must
+    /// match a declaration in a test module or its imports in at least one
+    /// mode, even if the declaration is unused.
+    pub size_overrides: Vec<OverrideRef>,
 }
 
 impl Default for Suite {
@@ -287,12 +226,22 @@ pub enum SuiteError {
     /// All modes are attempted; only failed modes appear here. Displaying
     /// the error combines matching diagnostics and names the affected modes
     /// and test modules.
+    ///
+    /// When override references could be checked in every mode, each
+    /// [`CompileError::Modules`] also lists size override references that
+    /// matched no declaration in any mode. A typo in one of these references
+    /// can leave a shader constant without a value and cause compilation to fail.
     #[error("{}", compile_messages(.0))]
     Compile(Vec<(String, CompileError)>),
     /// Names of modules with no active `test_` functions in any mode.
     /// Add tests or enable the WESL `@if` flags needed to include existing tests.
     #[error("test module(s) {0:?} have no test_ functions under any mode")]
     Untested(Vec<String>),
+    /// References in [`Suite::size_overrides`] with no matching declaration
+    /// in any test module or its imports under any mode. Check each reference's
+    /// module path, override name, and any `@if` conditions on the declaration.
+    #[error("{}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))]
+    UnresolvedOverrides(Vec<UnresolvedOverride>),
 }
 
 // Combine identical diagnostics across modes and list the affected mode
@@ -324,6 +273,8 @@ impl Suite {
     ///   in each failing module.
     /// - [`SuiteError::Untested`]: compilation succeeded, but one or more
     ///   modules have no active tests in any mode.
+    /// - [`SuiteError::UnresolvedOverrides`]: a size override has no matching
+    ///   declaration in the test modules or their imports under any mode.
     pub fn compile(&self, input: &TestInput<'_>) -> Result<CompiledSuite, SuiteError> {
         self.validate()?;
 
@@ -337,9 +288,27 @@ impl Suite {
             }
         }
         if !failures.is_empty() {
+            // Feature flags can hide an override in one mode but include it
+            // in another. Only report a reference as unmatched if every mode
+            // confirmed that it has no match.
+            let unmatched: Vec<&[UnresolvedOverride]> = plans
+                .iter()
+                .map(|(_, plan)| plan.unresolved_overrides())
+                .chain(failures.iter().map(|(_, error)| match error {
+                    CompileError::Modules { unresolved, .. } => unresolved.as_slice(),
+                    _ => &[],
+                }))
+                .collect();
+            let everywhere = unresolved_in_every_mode(&unmatched);
+            for (_, error) in &mut failures {
+                if let CompileError::Modules { unresolved, .. } = error {
+                    *unresolved = everywhere.clone();
+                }
+            }
             return Err(SuiteError::Compile(failures));
         }
         ensure_every_module_tested(&plans)?;
+        ensure_every_override_resolved(&plans)?;
         Ok(CompiledSuite { plans })
     }
 
@@ -363,6 +332,9 @@ impl Suite {
             // Feature flags may disable all tests in this mode. Suite::compile
             // later requires each module to have tests in at least one mode.
             allow_modules_without_tests: true,
+            // An @if condition may disable an override in this mode. Record
+            // unmatched references now and check for a match across all modes later.
+            allow_unresolved_overrides: true,
         };
         compile(input, &options)
     }
@@ -393,16 +365,60 @@ impl Suite {
         Ok(())
     }
 
-    // Create a configuration and set all size-dependent overrides to its lane count.
+    // Creates settings that assign this lane count to every size override in the suite.
     fn configuration(&self, name: String, size: u32) -> Configuration {
-        let mut config = Configuration::new(name, size);
-        for size_override in &self.size_overrides {
-            config
-                .constants
-                .insert(size_override.key(), f64::from(size));
+        Configuration {
+            size_overrides: self.size_overrides.clone(),
+            ..Configuration::new(name, size)
         }
-        config
     }
+}
+
+// Rejects size override references with no matching declaration in any mode.
+// The plans must all use the same configured references.
+fn ensure_every_override_resolved(plans: &[(Mode, TestPlan)]) -> Result<(), SuiteError> {
+    let unmatched: Vec<_> = plans
+        .iter()
+        .map(|(_, plan)| plan.unresolved_overrides())
+        .collect();
+    let unresolved = unresolved_in_every_mode(&unmatched);
+    if unresolved.is_empty() {
+        Ok(())
+    } else {
+        Err(SuiteError::UnresolvedOverrides(unresolved))
+    }
+}
+
+// Keeps only references reported as unmatched in every mode. Each input list
+// contains one mode's unmatched references. If the declaring module was found
+// in any mode, report the missing override name rather than a missing module.
+fn unresolved_in_every_mode(modes: &[&[UnresolvedOverride]]) -> Vec<UnresolvedOverride> {
+    modes
+        .first()
+        .copied()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|candidate| {
+            let reasons = modes
+                .iter()
+                .map(|unmatched| {
+                    unmatched
+                        .iter()
+                        .find(|other| other.reference == candidate.reference)
+                        .map(|other| other.reason)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let reason = if reasons.contains(&UnresolvedReason::NoSuchOverride) {
+                UnresolvedReason::NoSuchOverride
+            } else {
+                UnresolvedReason::ModuleNotImported
+            };
+            Some(UnresolvedOverride {
+                reference: candidate.reference.clone(),
+                reason,
+            })
+        })
+        .collect()
 }
 
 // Reject modules left without tests in every mode. The plans must have
@@ -496,6 +512,100 @@ mod tests {
     }
 
     #[test]
+    fn every_size_override_needs_a_match_under_some_mode() {
+        // Without the extra flag, both EXTRA and the test that uses it are disabled.
+        let resolver = resolver(
+            "@if(extra) override EXTRA: u32 = 1u;
+             @if(extra) @expects(true) fn test_extra(lane: u32) -> bool { return lane < EXTRA; }
+             @expects(true) fn test_plain() -> bool { return true; }",
+        );
+        let mut extra = Mode::new("extra");
+        extra.features.insert("extra".into(), true);
+        let suite = |modes, size_override: &str| Suite {
+            modes,
+            sizes: vec![3],
+            optional_sizes: Vec::new(),
+            size_overrides: vec![size_override.parse().unwrap()],
+        };
+        let compiled = suite(
+            vec![Mode::new("plain"), extra.clone()],
+            "package::tests::EXTRA",
+        )
+        .compile(&input(&resolver))
+        .unwrap();
+        let sized = &compiled.plans[1].1.tests()[1];
+        assert_eq!(sized.id().function, "test_extra");
+        assert_eq!(sized.constants(), &[("EXTRA".into(), 3.0)]);
+
+        let unresolved = |modes, size_override: &str| match suite(modes, size_override)
+            .compile(&input(&resolver))
+        {
+            Err(SuiteError::UnresolvedOverrides(unresolved)) => unresolved,
+            other => panic!("expected an unresolved override, got {other:?}"),
+        };
+        // No match is possible when the only mode disables EXTRA.
+        let missing = unresolved(vec![Mode::new("plain")], "package::tests::EXTRA");
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].reason, UnresolvedReason::NoSuchOverride);
+        // Enabling EXTRA cannot make the misspelled name EXTR match.
+        let typo = unresolved(
+            vec![Mode::new("plain"), extra.clone()],
+            "package::tests::EXTR",
+        );
+        assert_eq!(typo[0].reference.to_string(), "package::tests::EXTR");
+        assert_eq!(typo[0].reason, UnresolvedReason::NoSuchOverride);
+        // The declaring module must be a test module or one of its imports.
+        let stray = unresolved(vec![Mode::new("plain"), extra], "package::other::EXTRA");
+        assert_eq!(stray[0].reason, UnresolvedReason::ModuleNotImported);
+    }
+
+    #[test]
+    fn unmatched_size_overrides_are_reported_with_the_failures_they_cause() {
+        // NEEDED has no default value. Misspelling its name in the configuration
+        // leaves it without a value and causes compilation to fail.
+        let resolver = resolver(
+            "override NEEDED: u32;
+             @if(extra) override EXTRA: u32 = 1u;
+             @expects(true) fn test_lane(lane: u32) -> bool { return lane < NEEDED; }",
+        );
+        let mut extra = Mode::new("extra");
+        extra.features.insert("extra".into(), true);
+        let suite = Suite {
+            modes: vec![Mode::new("plain"), extra],
+            sizes: vec![3],
+            optional_sizes: Vec::new(),
+            size_overrides: vec![
+                "package::tests::NEDED".parse().unwrap(),
+                // EXTRA exists in the extra mode, so it must not be reported as unmatched.
+                "package::tests::EXTRA".parse().unwrap(),
+            ],
+        };
+        let error = suite.compile(&input(&resolver)).unwrap_err();
+        let SuiteError::Compile(failures) = &error else {
+            panic!("expected compile failures, got {error:?}");
+        };
+        assert_eq!(failures.len(), 2);
+        for (_, failure) in failures {
+            let CompileError::Modules { errors, unresolved } = failure else {
+                panic!("expected module errors, got {failure:?}");
+            };
+            assert!(errors[0].diagnostic.contains("has no value"), "{failure}");
+            let references: Vec<_> = unresolved.iter().map(|u| u.reference.to_string()).collect();
+            assert_eq!(references, ["package::tests::NEDED"]);
+            assert_eq!(unresolved[0].reason, UnresolvedReason::NoSuchOverride);
+        }
+        let text = error.to_string();
+        assert!(
+            text.starts_with(
+                "modes plain, extra: override `package::tests::NEDED` was not set: \
+                 module `package::tests` has no override `NEDED`\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("EXTRA"), "{text}");
+    }
+
+    #[test]
     fn compile_errors_from_every_mode_are_reported_once_each() {
         // The shared error should appear once with both mode names. The
         // second module adds an error only when the `extra` flag is enabled.
@@ -561,10 +671,11 @@ mod tests {
             .iter()
             .map(|test| (test.id().configuration.clone(), test.constants().to_vec()))
             .collect();
-        let key = "package::context::SIZE"
-            .parse::<SizeOverride>()
-            .unwrap()
-            .key();
+        let key = wesl::Mangler::mangle(
+            &wesl::mangler::EscapeMangler,
+            &"package::context".parse().unwrap(),
+            "SIZE",
+        );
         assert_ne!(key, "SIZE");
         assert_eq!(
             constants,
@@ -617,8 +728,9 @@ mod tests {
 
     #[test]
     fn size_override_paths_need_a_module() {
-        assert!("SIZE".parse::<SizeOverride>().is_err());
-        let parsed: SizeOverride = "lib::a::b::SIZE".parse().unwrap();
+        assert!("SIZE".parse::<OverrideRef>().is_err());
+        assert!("lib::a::".parse::<OverrideRef>().is_err());
+        let parsed: OverrideRef = "lib::a::b::SIZE".parse().unwrap();
         assert_eq!(parsed.module, "lib::a::b".parse().unwrap());
         assert_eq!(parsed.name, "SIZE");
     }

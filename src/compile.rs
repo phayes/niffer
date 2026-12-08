@@ -1,16 +1,60 @@
 use crate::{
-    CompileOptions, PlannedTest, ScalarValue, TestId, TestInput, TestPlan, Value, ValueShape,
-    expectation,
+    CompileOptions, Configuration, OverrideRef, PlannedTest, ScalarValue, TestId, TestInput,
+    TestPlan, Value, ValueShape, expectation,
     plan::{Step, TestBuffer},
 };
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt::Write,
     sync::Arc,
 };
-use wesl::syntax::{Attribute, Expression as WExpression, ExpressionNode, GlobalDeclaration};
+use wesl::{
+    sourcemap::SourceMap,
+    syntax::{
+        Attribute, DeclarationKind, Expression as WExpression, ExpressionNode, GlobalDeclaration,
+        ModulePath,
+    },
+};
+
+/// Why a configured reference did not match a shader `override` declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnresolvedReason {
+    /// The declaring module is neither a test module nor one of its imports.
+    /// Check the module path and whether the tests import from it.
+    ModuleNotImported,
+    /// The module is included, but has no `override` with this name under
+    /// the selected feature flags. Check the name and any `@if` conditions.
+    NoSuchOverride,
+}
+
+/// A configured reference with no matching declaration in any test module or its imports.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.message())]
+pub struct UnresolvedOverride {
+    /// Unmatched module and name supplied in [`Configuration::overrides`] or
+    /// [`Configuration::size_overrides`].
+    pub reference: OverrideRef,
+    /// Explanation of why this reference did not match a declaration.
+    pub reason: UnresolvedReason,
+}
+
+impl UnresolvedOverride {
+    fn message(&self) -> String {
+        let OverrideRef { module, name } = &self.reference;
+        match self.reason {
+            UnresolvedReason::ModuleNotImported => format!(
+                "override `{}` was not set: no test module imports from `{module}`",
+                self.reference
+            ),
+            UnresolvedReason::NoSuchOverride => format!(
+                "override `{}` was not set: module `{module}` has no override `{name}`",
+                self.reference
+            ),
+        }
+    }
+}
 
 /// The first compilation problem found in a test module or its imports.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -29,12 +73,30 @@ pub enum CompileError {
     /// Contains a description of what needs to be corrected.
     #[error("{0}")]
     Invalid(String),
-    /// Compilation problems, one per failing test module in input order.
-    /// Each entry reports the first problem found in that module or its imports.
-    /// Displaying the error combines identical diagnostics and lists the
-    /// affected modules together.
+    /// Test modules failed to compile. Unmatched override references are
+    /// included when they can be checked, to help identify possible typos.
+    /// Displaying the error lists these references first, then combines
+    /// identical compilation messages and names the affected modules.
     #[error("{}", self.messages().join("\n"))]
-    Modules(Vec<ModuleError>),
+    Modules {
+        /// The first compilation problem in each failing test module or its
+        /// imports, in the order the test modules were supplied.
+        errors: Vec<ModuleError>,
+        /// Configured module paths and names with no matching shader
+        /// `override` declaration in any test module or its imports. A typo
+        /// can leave an override (a constant set per test run) without a value
+        /// and cause compilation to fail.
+        ///
+        /// Included even when [`CompileOptions::allow_unresolved_overrides`]
+        /// is enabled. Empty if any module failed before these references
+        /// could be checked, because that module might contain a match.
+        unresolved: Vec<UnresolvedOverride>,
+    },
+    /// The modules compiled, but these configured references matched no
+    /// declaration in any test module or its imports. References appear once
+    /// each, in the order first configured.
+    #[error("{}", self.messages().join("\n"))]
+    UnresolvedOverrides(Vec<UnresolvedOverride>),
 }
 
 impl CompileError {
@@ -43,13 +105,21 @@ impl CompileError {
     pub(crate) fn messages(&self) -> Vec<String> {
         match self {
             Self::Invalid(message) => vec![message.clone()],
-            Self::Modules(errors) => grouped_messages(
-                errors
-                    .iter()
-                    .map(|error| (error.module.as_str(), error.diagnostic.clone())),
-                "in test module",
-                "in test modules",
-            ),
+            // Show unmatched references first: a typo may explain a compilation error.
+            Self::Modules { errors, unresolved } => unresolved
+                .iter()
+                .map(ToString::to_string)
+                .chain(grouped_messages(
+                    errors
+                        .iter()
+                        .map(|error| (error.module.as_str(), error.diagnostic.clone())),
+                    "in test module",
+                    "in test modules",
+                ))
+                .collect(),
+            Self::UnresolvedOverrides(unresolved) => {
+                unresolved.iter().map(ToString::to_string).collect()
+            }
         }
     }
 }
@@ -96,7 +166,15 @@ pub(crate) fn grouped_messages<'a>(
 /// Returns [`CompileError::Invalid`] for invalid inputs or settings, and
 /// [`CompileError::Modules`] for shader or test declaration errors. Module
 /// errors follow input order and include the first problem found in each
-/// failing module. No plan is returned if any module fails.
+/// failing module. No plan is returned if any module fails. When all modules
+/// could be checked for matching declarations, the error also lists unmatched
+/// override references: a typo can leave a shader constant without a value
+/// and cause compilation to fail.
+///
+/// Returns [`CompileError::UnresolvedOverrides`] if a configured reference has
+/// no matching `override` declaration in any test module or its imports under
+/// the selected feature flags. Set [`CompileOptions::allow_unresolved_overrides`]
+/// to record these references in the returned plan instead.
 ///
 /// Successful compilation does not guarantee that a GPU can run the plan; use
 /// [`crate::Runner::check_limits`] to check device limits before execution.
@@ -124,9 +202,10 @@ pub fn compile(input: &TestInput<'_>, options: &CompileOptions) -> Result<TestPl
     let compiled: Vec<_> = linked
         .into_par_iter()
         .map(|(name, linked)| {
+            let mut overrides = None;
             let result =
-                linked.and_then(|(syntax, roots)| compile_module(syntax, &name, &roots, options));
-            (name, result)
+                linked.and_then(|linked| compile_module(linked, &name, options, &mut overrides));
+            (name, result, overrides)
         })
         .collect();
 
@@ -135,7 +214,9 @@ pub fn compile(input: &TestInput<'_>, options: &CompileOptions) -> Result<TestPl
     let mut tests = Vec::new();
     let mut modules_without_tests = Vec::new();
     let mut errors = Vec::new();
-    for (module, result) in compiled {
+    let mut resolutions = Vec::new();
+    for (module, result, overrides) in compiled {
+        resolutions.push(overrides);
         match result {
             Ok(module_tests) => {
                 if module_tests.is_empty() {
@@ -149,25 +230,89 @@ pub fn compile(input: &TestInput<'_>, options: &CompileOptions) -> Result<TestPl
             }),
         }
     }
+
+    // A reference only needs to match in one test module or its imports.
+    // If any module failed before references could be checked, it might
+    // contain a match, so do not report unmatched references.
+    let unresolved = resolutions
+        .iter()
+        .map(|overrides| overrides.as_deref())
+        .collect::<Option<Vec<_>>>()
+        .map(unresolved_overrides)
+        .unwrap_or_default();
     if !errors.is_empty() {
-        return Err(CompileError::Modules(errors));
+        return Err(CompileError::Modules { errors, unresolved });
+    }
+    if !unresolved.is_empty() && !options.allow_unresolved_overrides {
+        return Err(CompileError::UnresolvedOverrides(unresolved));
     }
     Ok(TestPlan {
         tests,
         modules_without_tests,
+        unresolved_overrides: unresolved,
     })
 }
 
-// Combine a test module with its imports into one parsed shader. Also return
-// each function's name and byte range in the original test module, excluding
-// imported functions, so tests can be identified and located in their source.
+// Collect references with no match in any group, preserving first-seen order.
+// Each group records `None` for a match or a reason for a failure. If a module
+// was found in any group, report the missing name rather than a missing module.
+fn unresolved_overrides<'a>(
+    groups: impl IntoIterator<Item = &'a [(OverrideRef, Option<UnresolvedReason>)]>,
+) -> Vec<UnresolvedOverride> {
+    let mut merged: Vec<(OverrideRef, Option<UnresolvedReason>)> = Vec::new();
+    for (reference, outcome) in groups.into_iter().flatten() {
+        match merged.iter_mut().find(|(seen, _)| seen == reference) {
+            Some((_, merged)) => {
+                *merged = match (*merged, *outcome) {
+                    (None, _) | (_, None) => None,
+                    (Some(UnresolvedReason::NoSuchOverride), _)
+                    | (_, Some(UnresolvedReason::NoSuchOverride)) => {
+                        Some(UnresolvedReason::NoSuchOverride)
+                    }
+                    _ => Some(UnresolvedReason::ModuleNotImported),
+                }
+            }
+            None => merged.push((reference.clone(), *outcome)),
+        }
+    }
+    merged
+        .into_iter()
+        .filter_map(|(reference, reason)| {
+            Some(UnresolvedOverride {
+                reference,
+                reason: reason?,
+            })
+        })
+        .collect()
+}
+
+// A test module and its imports, with source information for finding tests and overrides.
+struct Linked {
+    // Shader syntax after combining the test module with its imports.
+    syntax: wesl::syntax::TranslationUnit,
+    // Functions declared in the test module, mapped from their original names
+    // to byte ranges in its source. Excludes imported functions.
+    roots: BTreeMap<String, std::ops::Range<usize>>,
+    // Paths of the test module and all modules included through its imports.
+    modules: Vec<ModulePath>,
+    // Override declarations in those modules, including unused declarations
+    // omitted from the combined shader.
+    overrides: Vec<DeclaredOverride>,
+}
+
+// Connects an override's declaring module and original name to its name after linking.
+struct DeclaredOverride {
+    module: ModulePath,
+    name: String,
+    linked: String,
+}
+
+// Compiles the test module at `path` and its imports into one shader, retaining
+// the source locations of tests and the original module and name of each override.
 fn link<R: wesl::resolver::Resolver>(
     compiler: &wesl::Compiler<R>,
-    path: &wesl::syntax::ModulePath,
-) -> Result<(
-    wesl::syntax::TranslationUnit,
-    BTreeMap<String, std::ops::Range<usize>>,
-)> {
+    path: &ModulePath,
+) -> Result<Linked> {
     let linked = compiler
         .compile_module(path)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -187,7 +332,36 @@ fn link<R: wesl::resolver::Resolver>(
             }
         })
         .collect();
-    Ok((linked.syntax, roots))
+
+    // Linking renames imported declarations. Recover their original names
+    // from the source map; declarations in the test module keep their names.
+    let sourcemap = linked.sourcemap.as_ref().context("missing source map")?;
+    let mut overrides = Vec::new();
+    for module in &linked.modules {
+        for declaration in &module.syntax.global_declarations {
+            let GlobalDeclaration::Declaration(declaration) = declaration.node() else {
+                continue;
+            };
+            if declaration.kind != DeclarationKind::Override {
+                continue;
+            }
+            let linked_name = declaration.ident.to_string();
+            let name = sourcemap
+                .item(&linked_name)
+                .map_or_else(|| linked_name.clone(), |entry| entry.name.clone());
+            overrides.push(DeclaredOverride {
+                module: module.path.clone(),
+                name,
+                linked: linked_name,
+            });
+        }
+    }
+    Ok(Linked {
+        modules: linked.modules.iter().map(|m| m.path.clone()).collect(),
+        syntax: linked.syntax,
+        roots,
+        overrides,
+    })
 }
 
 fn validate_options(input: &TestInput<'_>, options: &CompileOptions) -> Result<()> {
@@ -210,12 +384,32 @@ fn validate_options(input: &TestInput<'_>, options: &CompileOptions) -> Result<(
             "configuration names must be nonempty and unique"
         );
         ensure!(config.workgroup_size > 0, "workgroup size must be positive");
+        let mut overrides = HashSet::new();
+        for reference in configured_overrides(config) {
+            ensure!(
+                overrides.insert(reference),
+                "configuration `{}` sets override `{reference}` more than once",
+                config.name
+            );
+        }
         ensure!(
-            config.constants.values().all(|v| v.is_finite()),
+            config
+                .overrides
+                .iter()
+                .all(|(_, value)| !matches!(value, ScalarValue::F32(v) if !v.is_finite())),
             "pipeline overrides must be finite"
         );
     }
     Ok(())
+}
+
+// Lists references from both override fields, with explicit values before lane-count values.
+fn configured_overrides(config: &Configuration) -> impl Iterator<Item = &OverrideRef> {
+    config
+        .overrides
+        .iter()
+        .map(|(reference, _)| reference)
+        .chain(&config.size_overrides)
 }
 
 struct Case {
@@ -369,32 +563,159 @@ fn assignment_arguments(arguments: &[ExpressionNode]) -> Result<(String, Express
 // Returns the pipeline key and numeric value for `assignment`. The target must
 // be an override declared in `module`; the value must fit the override's type.
 fn resolve_assignment(module: &naga::Module, assignment: &Assignment) -> Result<(String, f64)> {
-    let (_, target) = module
-        .overrides
-        .iter()
-        .find(|(_, o)| o.name.as_deref() == Some(assignment.target.as_str()))
-        .with_context(|| {
-            format!(
-                "`{}` is not a pipeline override in the linked module",
-                assignment.target
-            )
-        })?;
-    let key = target
-        .id
-        .map_or_else(|| assignment.target.clone(), |id| id.to_string());
+    let target = pipeline_override(module, &assignment.target).with_context(|| {
+        format!(
+            "`{}` is not a pipeline override in the linked module",
+            assignment.target
+        )
+    })?;
     let value = expectation::expected(
         &module.types,
         &module.types[target.ty].inner,
         &assignment.value,
     )?;
-    let number = match value.components.as_slice() {
-        [ScalarValue::Bool(v)] => f64::from(u8::from(*v)),
-        [ScalarValue::I32(v)] => f64::from(*v),
-        [ScalarValue::U32(v)] => f64::from(*v),
-        [ScalarValue::F32(v)] => f64::from(*v),
-        _ => bail!("pipeline overrides must have a scalar type"),
+    let [value] = value.components.as_slice() else {
+        bail!("pipeline overrides must have a scalar type");
     };
-    Ok((key, number))
+    Ok((target.key, pipeline_number(*value)))
+}
+
+// An override's declared type and the key used to set its GPU pipeline value.
+// The key is its numeric @id, if present, or its name after linking.
+struct PipelineOverride {
+    key: String,
+    ty: naga::Handle<naga::Type>,
+}
+
+// Looks up an override by its name after linking and returns its pipeline key and type.
+fn pipeline_override(module: &naga::Module, linked: &str) -> Option<PipelineOverride> {
+    let (_, target) = module
+        .overrides
+        .iter()
+        .find(|(_, o)| o.name.as_deref() == Some(linked))?;
+    Some(PipelineOverride {
+        key: target
+            .id
+            .map_or_else(|| linked.to_owned(), |id| id.to_string()),
+        ty: target.ty,
+    })
+}
+
+// Converts a scalar to the numeric format used by GPU pipeline settings.
+// Booleans become 0 for false and 1 for true.
+fn pipeline_number(value: ScalarValue) -> f64 {
+    match value {
+        ScalarValue::Bool(v) => f64::from(u8::from(v)),
+        ScalarValue::I32(v) => f64::from(v),
+        ScalarValue::U32(v) => f64::from(v),
+        ScalarValue::F32(v) => f64::from(v),
+    }
+}
+
+// Result of matching one configured reference against a test module and its imports.
+enum Resolution {
+    // The override is present in the combined shader and can be set using `key`.
+    // `zero` identifies its scalar type; `ty` is the WGSL type name for diagnostics.
+    Applied {
+        key: String,
+        zero: ScalarValue,
+        ty: String,
+    },
+    // The declaration exists, but is unused and absent from the combined shader.
+    Unused,
+    // No matching declaration was found; records why the match failed.
+    Unresolved(UnresolvedReason),
+}
+
+// Finds the declaration named by `reference` in the test module or its imports,
+// then checks whether it remains in the combined shader. Returns an error if
+// a remaining override has an unsupported type.
+fn resolve_override(
+    linked: &Linked,
+    module: &naga::Module,
+    reference: &OverrideRef,
+) -> Result<Resolution> {
+    let Some(declared) = linked
+        .overrides
+        .iter()
+        .find(|o| o.module == reference.module && o.name == reference.name)
+    else {
+        return Ok(Resolution::Unresolved(
+            if linked.modules.contains(&reference.module) {
+                UnresolvedReason::NoSuchOverride
+            } else {
+                UnresolvedReason::ModuleNotImported
+            },
+        ));
+    };
+    let Some(target) = pipeline_override(module, &declared.linked) else {
+        return Ok(Resolution::Unused);
+    };
+    let (_, zero, ty) = expectation::shape(&module.types, &module.types[target.ty].inner)
+        .with_context(|| format!("override `{reference}` has an unsupported type"))?;
+    Ok(Resolution::Applied {
+        key: target.key,
+        zero,
+        ty,
+    })
+}
+
+// Builds pipeline settings for overrides present in this shader, using the
+// previously resolved references. Skips unused and unmatched references.
+// Rejects explicit values of the wrong type and lane counts that cannot be
+// represented by the declared numeric type.
+fn configured_constants(
+    config: &Configuration,
+    resolved: &[(OverrideRef, Resolution)],
+) -> Result<Vec<(String, f64)>> {
+    let applied = |reference: &OverrideRef| {
+        resolved
+            .iter()
+            .find_map(|(seen, resolution)| match resolution {
+                Resolution::Applied { key, zero, ty } if seen == reference => {
+                    Some((key, *zero, ty))
+                }
+                _ => None,
+            })
+    };
+    let mut constants = Vec::new();
+    for (reference, value) in &config.overrides {
+        let Some((key, zero, ty)) = applied(reference) else {
+            continue;
+        };
+        ensure!(
+            std::mem::discriminant(&zero) == std::mem::discriminant(value),
+            "configuration `{}` sets override `{reference}` to {value}, but it is declared as {ty}",
+            config.name
+        );
+        constants.push((key.clone(), pipeline_number(*value)));
+    }
+    for reference in &config.size_overrides {
+        let Some((key, zero, ty)) = applied(reference) else {
+            continue;
+        };
+        let size = config.workgroup_size;
+        let value = match zero {
+            ScalarValue::U32(_) => ScalarValue::U32(size),
+            ScalarValue::I32(_) => ScalarValue::I32(i32::try_from(size).with_context(|| {
+                format!("workgroup size {size} does not fit override `{reference}`")
+            })?),
+            ScalarValue::F32(_) => {
+                let value = size as f32;
+                ensure!(
+                    f64::from(value) == f64::from(size),
+                    "workgroup size {size} does not fit override `{reference}`"
+                );
+                ScalarValue::F32(value)
+            }
+            ScalarValue::Bool(_) => bail!(
+                "configuration `{}` cannot set override `{reference}` to its workgroup size: it is declared as {ty}",
+                config.name
+            ),
+        };
+        constants.push((key.clone(), pipeline_number(value)));
+    }
+    Ok(constants)
 }
 
 enum Argument {
@@ -527,12 +848,19 @@ fn setup_function(
     Ok((name.to_owned(), argument(module, function)?))
 }
 
+// Compiles one test module and its imports into planned tests. Records
+// override matches so callers can report unmatched references even if a
+// later compilation step fails. Each reference gets `None` for a match
+// (including unused declarations), or a reason for no match. The outer
+// `overrides` option stays `None` if compilation fails before this check finishes.
 fn compile_module(
-    mut syntax: wesl::syntax::TranslationUnit,
+    mut linked_module: Linked,
     module_name: &str,
-    roots: &BTreeMap<String, std::ops::Range<usize>>,
     options: &CompileOptions,
+    overrides: &mut Option<Vec<(OverrideRef, Option<UnresolvedReason>)>>,
 ) -> Result<Vec<PlannedTest>> {
+    let syntax = &mut linked_module.syntax;
+    let roots = &linked_module.roots;
     let mut expectations: BTreeMap<String, ExpressionNode> = BTreeMap::new();
     let mut assignments: BTreeMap<String, Vec<Assignment>> = BTreeMap::new();
     let mut resources: BTreeMap<String, Resources> = BTreeMap::new();
@@ -621,6 +949,30 @@ fn compile_module(
     }
     let linked = syntax.to_string();
     let module = parse(&linked)?;
+
+    // Look up each distinct configured reference once for this test module.
+    let mut resolved: Vec<(OverrideRef, Resolution)> = Vec::new();
+    for reference in std::iter::once(&options.invocation)
+        .chain(&options.workgroups)
+        .flat_map(configured_overrides)
+    {
+        if resolved.iter().all(|(seen, _)| seen != reference) {
+            let resolution = resolve_override(&linked_module, &module, reference)?;
+            resolved.push((reference.clone(), resolution));
+        }
+    }
+    *overrides = Some(
+        resolved
+            .iter()
+            .map(|(reference, resolution)| {
+                let unresolved = match resolution {
+                    Resolution::Unresolved(reason) => Some(*reason),
+                    Resolution::Applied { .. } | Resolution::Unused => None,
+                };
+                (reference.clone(), unresolved)
+            })
+            .collect(),
+    );
 
     // Find the test storage variables. Group 0 belongs to the harness's
     // results, and each variable needs its own binding so `@buffer_view`
@@ -734,17 +1086,7 @@ fn compile_module(
         let wgsl: Arc<str> = format!("{linked}\n{harness}").into();
         let module = parse(&wgsl)?;
         let info = validate_with_subgroups(&module, options.enable_subgroups)?;
-        let constants: Vec<_> = config
-            .constants
-            .iter()
-            .filter(|(key, _)| {
-                module.overrides.iter().any(|(_, value)| {
-                    value.id.map(|id| id.to_string()).as_ref() == Some(key)
-                        || (value.id.is_none() && value.name.as_ref() == Some(key))
-                })
-            })
-            .map(|(k, &v)| (k.clone(), v))
-            .collect();
+        let constants = configured_constants(config, &resolved)?;
         for (index, case) in selected.iter().enumerate() {
             // Add the test's own override values to the configuration's.
             let mut test_constants = constants.clone();

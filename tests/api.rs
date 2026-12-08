@@ -28,7 +28,7 @@ fn compile_with(
 // inputs or settings, or if the number of failing modules is not one.
 fn module_error(error: niffer::CompileError) -> niffer::ModuleError {
     match error {
-        niffer::CompileError::Modules(mut errors) if errors.len() == 1 => errors.remove(0),
+        niffer::CompileError::Modules { mut errors, .. } if errors.len() == 1 => errors.remove(0),
         other => panic!("expected one module error, got {other:?}"),
     }
 }
@@ -167,7 +167,7 @@ fn every_failing_module_is_reported_in_input_order() {
     .unwrap_err();
 
     // Report all failing modules in input order, omitting the successful one.
-    let niffer::CompileError::Modules(errors) = &error else {
+    let niffer::CompileError::Modules { errors, .. } = &error else {
         panic!("expected module errors, got {error:?}");
     };
     let modules: Vec<_> = errors.iter().map(|e| e.module.as_str()).collect();
@@ -225,7 +225,7 @@ fn a_problem_shared_by_several_modules_is_displayed_once() {
     .unwrap_err();
 
     // The error still lists every failing module separately.
-    let niffer::CompileError::Modules(errors) = &error else {
+    let niffer::CompileError::Modules { errors, .. } = &error else {
         panic!("expected module errors, got {error:?}");
     };
     assert_eq!(errors.len(), 3);
@@ -274,7 +274,8 @@ fn configurations_are_explicit_and_specialized_before_execution() {
             .into_iter()
             .map(|size| {
                 let mut c = Configuration::new(format!("size={size}"), size);
-                c.constants.insert("SIZE".into(), size as f64);
+                c.overrides
+                    .push(("package::tests::SIZE".parse().unwrap(), S::U32(size)));
                 c
             })
             .collect(),
@@ -289,7 +290,7 @@ fn configurations_are_explicit_and_specialized_before_execution() {
         assert_eq!(test.workgroup_size(), size);
         assert_eq!(test.constants(), &[("SIZE".into(), size as f64)]);
     }
-    options.workgroups[1].constants.insert("SIZE".into(), 0.0);
+    options.workgroups[1].overrides[0].1 = S::U32(0);
     let error = compile_with(source, &options).unwrap_err();
     assert!(
         error
@@ -863,7 +864,10 @@ fn pipeline_override_misuse_fails_during_compilation() {
 
     // A configuration and a test cannot both set the same override.
     let mut options = CompileOptions::default();
-    options.invocation.constants.insert("CAPACITY".into(), 4.0);
+    options
+        .invocation
+        .overrides
+        .push(("package::tests::CAPACITY".parse().unwrap(), S::U32(4)));
     let source = format!("{CAPACITY_SOURCE} @pipeline_override(CAPACITY, 4u) @expects(4u) {fill}");
     let error = module_error(compile_with(&source, &options).unwrap_err());
     assert!(
@@ -910,5 +914,285 @@ fn gpu_applies_each_tests_override_values() {
     let plan = compile_with(&source, &options).unwrap();
     let report = niffer::Runner::new().unwrap().run(&plan);
     assert_eq!(report.passed(), 3, "{report:#?}");
+    assert!(report.is_success());
+}
+
+// Provides library overrides with several scalar types and a numeric @id.
+// One test module imports some of them and declares a local override;
+// another imports nothing, so its tests need no override values.
+fn override_resolver() -> VirtualResolver<'static> {
+    let mut resolver = VirtualResolver::new();
+    resolver.add_module(
+        "package::lib".parse().unwrap(),
+        "public override SIZE: u32; @id(7) public override TAGGED: i32 = 1i;
+         public override FLAG: bool = false; public override SPARE: u32 = 0u;"
+            .into(),
+    );
+    resolver.add_module(
+        "package::root".parse().unwrap(),
+        "import package::lib::{SIZE, TAGGED, FLAG};
+         override LOCAL: u32 = 99u;
+         @expects(true) fn test_all(lane: u32) -> bool {
+             return SIZE == LOCAL && TAGGED == 5i && !FLAG && lane < SIZE;
+         }"
+        .into(),
+    );
+    resolver.add_module(
+        "package::plain".parse().unwrap(),
+        "@expects(true) fn test_plain(lane: u32) -> bool { return true; }".into(),
+    );
+    resolver
+}
+
+fn compile_overrides(
+    configure: impl FnOnce(&mut CompileOptions),
+) -> Result<niffer::TestPlan, niffer::CompileError> {
+    let resolver = override_resolver();
+    let mut options = CompileOptions {
+        workgroups: vec![Configuration::new("size=4", 4)],
+        ..Default::default()
+    };
+    configure(&mut options);
+    niffer::compile(
+        &TestInput {
+            resolver: &resolver,
+            modules: vec![
+                "package::root".parse().unwrap(),
+                "package::plain".parse().unwrap(),
+            ],
+        },
+        &options,
+    )
+}
+
+#[test]
+fn configuration_overrides_resolve_by_declaring_module() {
+    let plan = compile_overrides(|options| {
+        let config = &mut options.workgroups[0];
+        config.size_overrides = vec![
+            "package::lib::SIZE".parse().unwrap(),
+            // A reference can name an override declared in the test module itself.
+            "package::root::LOCAL".parse().unwrap(),
+        ];
+        config.overrides = vec![
+            ("package::lib::TAGGED".parse().unwrap(), S::I32(5)),
+            // An unused declaration in an imported module still counts as a match.
+            ("package::lib::SPARE".parse().unwrap(), S::U32(3)),
+        ];
+    })
+    .unwrap();
+    assert!(plan.unresolved_overrides().is_empty());
+    let size = wesl::Mangler::mangle(
+        &wesl::mangler::EscapeMangler,
+        &"package::lib".parse().unwrap(),
+        "SIZE",
+    );
+    let constants = |function: &str| {
+        let test = plan
+            .tests()
+            .iter()
+            .find(|test| test.id().function == function)
+            .unwrap();
+        let mut constants = test.constants().to_vec();
+        constants.sort_by(|a, b| a.0.cmp(&b.0));
+        constants
+    };
+    // TAGGED uses its numeric @id as the pipeline key; the others use linked names.
+    let mut expected = vec![
+        (size, 4.0),
+        ("LOCAL".to_owned(), 4.0),
+        ("7".to_owned(), 5.0),
+    ];
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(constants("test_all"), expected);
+    // The module without imports receives no values for these overrides.
+    assert!(constants("test_plain").is_empty());
+}
+
+#[test]
+fn configuration_overrides_that_match_nothing_are_errors() {
+    use niffer::{CompileError, UnresolvedReason};
+    let unmatched = |options: &mut CompileOptions| {
+        options.workgroups[0].size_overrides = vec![
+            "package::lib::SIZE".parse().unwrap(),
+            "package::lib::SIZ".parse().unwrap(),
+            "package::nowhere::SIZE".parse().unwrap(),
+        ];
+    };
+    let expected = [
+        ("package::lib::SIZ", UnresolvedReason::NoSuchOverride),
+        (
+            "package::nowhere::SIZE",
+            UnresolvedReason::ModuleNotImported,
+        ),
+    ];
+    let error = compile_overrides(unmatched).unwrap_err();
+    let CompileError::UnresolvedOverrides(unresolved) = &error else {
+        panic!("expected unresolved overrides, got {error:?}");
+    };
+    let found: Vec<_> = unresolved
+        .iter()
+        .map(|u| (u.reference.to_string(), u.reason))
+        .collect();
+    assert_eq!(
+        found,
+        expected.map(|(reference, reason)| (reference.to_owned(), reason))
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains("module `package::lib` has no override `SIZ`"),
+        "{text}"
+    );
+    assert!(
+        text.contains("no test module imports from `package::nowhere`"),
+        "{text}"
+    );
+
+    // Allowing unmatched references records them in the plan instead of returning an error.
+    let plan = compile_overrides(|options| {
+        unmatched(options);
+        options.allow_unresolved_overrides = true;
+    })
+    .unwrap();
+    assert_eq!(plan.unresolved_overrides(), unresolved.as_slice());
+}
+
+#[test]
+fn unmatched_overrides_are_listed_with_the_module_errors_they_may_cause() {
+    use niffer::CompileError;
+    // SIZE has no default value. Configuring SIZ instead leaves SIZE without
+    // a value, so the error should report both the typo and the compilation failure.
+    let misspelled = |options: &mut CompileOptions| {
+        options.workgroups[0].size_overrides = vec!["package::lib::SIZ".parse().unwrap()];
+    };
+    let error = compile_overrides(misspelled).unwrap_err();
+    let CompileError::Modules { errors, unresolved } = &error else {
+        panic!("expected module errors, got {error:?}");
+    };
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].diagnostic.contains("has no value"), "{error}");
+    assert_eq!(unresolved.len(), 1);
+    assert_eq!(unresolved[0].reference.to_string(), "package::lib::SIZ");
+    let text = error.to_string();
+    assert!(
+        text.starts_with("override `package::lib::SIZ` was not set: "),
+        "{text}"
+    );
+
+    // A syntax error prevents checking the broken module for overrides.
+    // It might contain a match, so no references can be reported as unmatched.
+    let mut resolver = override_resolver();
+    resolver.add_module(
+        "package::broken".parse().unwrap(),
+        "fn broken( -> u32 { return 1u; }".into(),
+    );
+    let mut options = CompileOptions {
+        workgroups: vec![Configuration::new("size=4", 4)],
+        ..Default::default()
+    };
+    misspelled(&mut options);
+    let error = niffer::compile(
+        &TestInput {
+            resolver: &resolver,
+            modules: vec![
+                "package::root".parse().unwrap(),
+                "package::broken".parse().unwrap(),
+            ],
+        },
+        &options,
+    )
+    .unwrap_err();
+    let CompileError::Modules { errors, unresolved } = &error else {
+        panic!("expected module errors, got {error:?}");
+    };
+    assert_eq!(errors.len(), 2);
+    assert!(unresolved.is_empty(), "{error}");
+}
+
+#[test]
+fn configuration_override_values_must_fit_the_declared_type() {
+    use niffer::CompileError;
+    let diagnostic = |configure: fn(&mut Configuration)| {
+        let error = compile_overrides(|options| configure(&mut options.workgroups[0])).unwrap_err();
+        match error {
+            CompileError::Modules { errors, .. } if errors.len() == 1 => {
+                assert_eq!(errors[0].module, "package::root");
+                errors[0].diagnostic.clone()
+            }
+            other => panic!("expected one module error, got {other:?}"),
+        }
+    };
+    // Size overrides must be numeric; a bool cannot hold a lane count.
+    let text = diagnostic(|config| {
+        config.size_overrides = vec!["package::lib::FLAG".parse().unwrap()];
+    });
+    assert!(
+        text.contains("`package::lib::FLAG`") && text.contains("declared as bool"),
+        "{text}"
+    );
+    // Even a positive i32 value is rejected for an override declared as u32.
+    let text = diagnostic(|config| {
+        config.overrides = vec![("package::lib::SIZE".parse().unwrap(), S::I32(4))];
+    });
+    assert!(
+        text.contains("`package::lib::SIZE` to 4i") && text.contains("declared as u32"),
+        "{text}"
+    );
+
+    // The same reference cannot appear in both override fields of a configuration.
+    let error = compile_overrides(|options| {
+        let config = &mut options.workgroups[0];
+        config.size_overrides = vec!["package::lib::SIZE".parse().unwrap()];
+        config.overrides = vec![("package::lib::SIZE".parse().unwrap(), S::U32(4))];
+    })
+    .unwrap_err();
+    assert!(
+        matches!(&error, CompileError::Invalid(text) if text.contains("more than once")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn size_overrides_convert_to_signed_and_float_types() {
+    let source = "override COUNT: i32 = 0i; override WIDTH: f32 = 0.0;
+        @expects(true) fn test_sizes(lane: u32) -> bool { return COUNT == 6i && WIDTH == 6.0; }";
+    let options = |size, overrides: &[&str]| {
+        let mut config = Configuration::new("sized", size);
+        config.size_overrides = overrides.iter().map(|o| o.parse().unwrap()).collect();
+        CompileOptions {
+            workgroups: vec![config],
+            ..Default::default()
+        }
+    };
+    let (count, width) = ("package::tests::COUNT", "package::tests::WIDTH");
+    let plan = compile_with(source, &options(6, &[count, width])).unwrap();
+    assert_eq!(
+        plan.tests()[0].constants(),
+        &[("COUNT".into(), 6.0), ("WIDTH".into(), 6.0)]
+    );
+
+    // A floating-point override value cannot be infinity or NaN.
+    let mut infinite = options(6, &[count]);
+    infinite.workgroups[0].overrides = vec![(width.parse().unwrap(), S::F32(f32::INFINITY))];
+    let error = compile_with(source, &infinite).unwrap_err();
+    assert!(
+        matches!(&error, niffer::CompileError::Invalid(text) if text.contains("finite")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn gpu_applies_overrides_declared_by_the_test_module() {
+    let plan = compile_overrides(|options| {
+        let config = &mut options.workgroups[0];
+        config.size_overrides = vec![
+            "package::lib::SIZE".parse().unwrap(),
+            "package::root::LOCAL".parse().unwrap(),
+        ];
+        config.overrides = vec![("package::lib::TAGGED".parse().unwrap(), S::I32(5))];
+    })
+    .unwrap();
+    let report = niffer::Runner::new().unwrap().run(&plan);
+    assert_eq!(report.passed(), 2, "{report:#?}");
     assert!(report.is_success());
 }

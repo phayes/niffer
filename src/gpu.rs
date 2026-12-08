@@ -684,7 +684,10 @@ mod tests {
             .into(),
         );
         let mut config = Configuration::new("large", 257);
-        config.constants.insert("count".into(), 257.0);
+        config.overrides.push((
+            "package::resources::count".parse().unwrap(),
+            crate::ScalarValue::U32(257),
+        ));
         let plan = crate::compile(
             &TestInput {
                 resolver: &resolver,

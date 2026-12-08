@@ -183,7 +183,7 @@
 //! - `NAME` does not refer to a shader override;
 //! - the test sets the same override twice;
 //! - the value is not a literal of the override's type;
-//! - the test sets an override its [`Configuration::constants`] already set;
+//! - the test sets an override its [`Configuration`] already set;
 //! - an override the test uses has no value: no default, and nothing sets it.
 //!
 //! Each test uses its own override values, even when tests share shader source.
@@ -313,6 +313,9 @@
 //! list of failing test modules, each with the first problem found while compiling
 //! it or its imports. The displayed text groups identical problems and names all
 //! affected test modules; the list still contains a separate entry for each module.
+//! By default, it also rejects configured references with no matching `override`
+//! declaration in any test module or its imports, helping catch a misspelled
+//! module path or constant name in an [`OverrideRef`].
 //! [`Suite::compile`] returns a [`SuiteError`]; compilation failures include
 //! every failing mode (a combination of feature flags). Identical messages,
 //! including their affected module names, are also grouped across modes.
@@ -340,17 +343,17 @@ mod report;
 mod suite;
 mod text;
 
-pub use compile::{CompileError, ModuleError, compile};
+pub use compile::{CompileError, ModuleError, UnresolvedOverride, UnresolvedReason, compile};
 pub use discover::{ScanError, TestFiles};
 pub use export::{ExportError, write_wgsl};
 pub use filter::Filter;
 pub use gpu::{DeviceError, LimitError, Runner};
-pub use input::{CompileOptions, Configuration, TestInput};
+pub use input::{CompileOptions, Configuration, OverrideRef, OverrideRefError, TestInput};
 pub use plan::{PlannedTest, TestId, TestPlan};
 pub use report::{
     Component, Failure, ScalarValue, SkipReason, Status, TestOutcome, TestReport, Value, ValueShape,
 };
-pub use suite::{CompiledSuite, Mode, SizeOverride, SizeOverrideError, Suite, SuiteError};
+pub use suite::{CompiledSuite, Mode, Suite, SuiteError};
 pub use suite::{ModeReport, SuiteReport};
 pub use text::write_report;
 pub use text::write_test_report;

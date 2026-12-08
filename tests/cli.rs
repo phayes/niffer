@@ -303,3 +303,40 @@ fn example_project_compiles_and_passes() {
         "{text}"
     );
 }
+
+#[test]
+fn check_rejects_size_overrides_that_match_nothing() {
+    let project = fixture();
+    // Keep the valid size override so the only failure comes from the added typo.
+    edit(
+        project.path(),
+        "niffer.toml",
+        "\"basic::context::GROUP_SIZE\"",
+        "\"basic::context::GROUP_SIZE\", \"basic::context::GROUP_SIZ\"",
+    );
+    let output = niffer(project.path(), &["check"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("module `basic::context` has no override `GROUP_SIZ`"),
+        "{}",
+        stderr(&output)
+    );
+
+    // Replacing the valid entry with the typo leaves GROUP_SIZE without a
+    // value. Report the typo alongside the resulting compilation error.
+    let project = fixture();
+    edit(
+        project.path(),
+        "niffer.toml",
+        "basic::context::GROUP_SIZE",
+        "basic::context::GROUP_SIZ",
+    );
+    let output = niffer(project.path(), &["check"]);
+    assert!(!output.status.success());
+    let text = stderr(&output);
+    assert!(
+        text.contains("module `basic::context` has no override `GROUP_SIZ`"),
+        "{text}"
+    );
+    assert!(text.contains("has no value"), "{text}");
+}

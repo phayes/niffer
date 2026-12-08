@@ -1,4 +1,4 @@
-use crate::Value;
+use crate::{UnresolvedOverride, Value};
 use std::sync::Arc;
 
 /// Identifies a test function and the configuration used to run it.
@@ -118,6 +118,7 @@ impl PlannedTest {
 pub struct TestPlan {
     pub(crate) tests: Vec<PlannedTest>,
     pub(crate) modules_without_tests: Vec<String>,
+    pub(crate) unresolved_overrides: Vec<UnresolvedOverride>,
 }
 
 impl TestPlan {
@@ -141,5 +142,17 @@ impl TestPlan {
     /// is enabled. Removing tests with [`Self::retain`] does not update this list.
     pub fn modules_without_tests(&self) -> &[String] {
         &self.modules_without_tests
+    }
+
+    /// Returns configured references with no matching declaration in any test
+    /// module or its imports, along with the reason each failed to match.
+    /// Each reference appears once, in the order first configured.
+    ///
+    /// This list is empty unless
+    /// [`CompileOptions::allow_unresolved_overrides`](crate::CompileOptions::allow_unresolved_overrides)
+    /// was enabled. It describes compilation results; filtering tests with
+    /// [`Self::retain`] does not change it.
+    pub fn unresolved_overrides(&self) -> &[UnresolvedOverride] {
+        &self.unresolved_overrides
     }
 }
