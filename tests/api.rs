@@ -1681,3 +1681,47 @@ fn wrong_arity_buffer_reports_the_attribute_position() {
         error.diagnostic
     );
 }
+
+#[test]
+fn a_package_imported_by_the_library_and_the_test_is_one_package() {
+    // The library and the test both import `dep`; a `dep` struct made in the
+    // test must be the type the library function takes.
+    let root = tempfile::tempdir().unwrap();
+    let write = |path: &str, source: &str| {
+        let path = root.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    };
+    write(
+        "dep/thing.wesl",
+        "public struct Thing { value: u32 }\npublic fn make() -> Thing { return Thing(7u); }\n",
+    );
+    write(
+        "lib/use.wesl",
+        "import dep::thing::Thing;\npublic fn value_of(t: Thing) -> u32 { return t.value; }\n",
+    );
+    write(
+        "tests/probe.test.wesl",
+        "import mylib::use::value_of;\nimport dep::thing::make;\n\
+         @expects(7u) fn test_shared() -> u32 { return value_of(make()); }\n",
+    );
+
+    let tests = niffer::TestFiles::scan(&[root.path().join("tests")], ".test.wesl").unwrap();
+    let modules = tests.modules();
+    let mut router = wesl::resolver::Router::new();
+    let mount = |router: &mut wesl::resolver::Router, name: &str, dir: &str| {
+        router.mount_resolver(
+            name.parse().unwrap(),
+            wesl::resolver::FileResolver::new(root.path().join(dir)),
+        );
+    };
+    mount(&mut router, "mylib", "lib");
+    mount(&mut router, "dep", "dep");
+    router.mount_resolver(niffer::TestFiles::ROOT.parse().unwrap(), tests);
+    let input = TestInput {
+        resolver: &router,
+        modules,
+    };
+    let compiled = niffer::compile(&input, &CompileOptions::default()).unwrap();
+    assert_eq!(compiled.tests(), 1);
+}

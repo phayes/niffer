@@ -181,6 +181,60 @@ fn grouped_messages<'a>(
         .collect()
 }
 
+/// A resolver that treats every package as one shared instance, whichever
+/// package imports it.
+///
+/// WESL names a package imported from inside another package `parent/child`.
+/// niffer mounts each package once under its own name, so `parent/child` and
+/// `child` are the same package: both resolve to `child`, and their
+/// declarations link once, as with Cargo packages that share a dependency.
+/// A path the wrapped resolver already canonicalizes is left to it.
+struct SharedPackages<'a>(&'a dyn wesl::resolver::Resolver);
+
+impl SharedPackages<'_> {
+    /// Returns `path` with a nested package origin reduced to its last name.
+    fn shared(&self, path: &ModulePath) -> ModulePath {
+        let canonical = self.0.canonical_path(path);
+        if canonical != *path {
+            return canonical;
+        }
+        match &path.origin {
+            wesl::syntax::PathOrigin::Package(name) if name.contains('/') => {
+                let child = name.rsplit('/').next().unwrap_or(name).to_owned();
+                ModulePath::new(
+                    wesl::syntax::PathOrigin::Package(child),
+                    path.components.clone(),
+                )
+            }
+            _ => path.clone(),
+        }
+    }
+}
+
+impl wesl::resolver::Resolver for SharedPackages<'_> {
+    fn resolve_source<'a>(
+        &'a self,
+        path: &ModulePath,
+    ) -> Result<std::borrow::Cow<'a, str>, wesl::error::ResolveError> {
+        self.0.resolve_source(&self.shared(path))
+    }
+    fn display_name(&self, path: &ModulePath) -> Option<String> {
+        self.0.display_name(&self.shared(path))
+    }
+    fn fs_path(&self, path: &ModulePath) -> Result<std::path::PathBuf, wesl::error::ResolveError> {
+        self.0.fs_path(&self.shared(path))
+    }
+    fn module_path(
+        &self,
+        fs_path: &std::path::Path,
+    ) -> Result<ModulePath, wesl::error::ResolveError> {
+        self.0.module_path(fs_path)
+    }
+    fn canonical_path(&self, path: &ModulePath) -> ModulePath {
+        self.shared(path)
+    }
+}
+
 /// Prepares tests in every requested shader mode without using a GPU or running tests.
 ///
 /// Pass the test module paths and a source resolver in `input`, and select modes
@@ -231,7 +285,8 @@ pub fn compile(
         for (name, &enabled) in &mode.features {
             compiler_options.features.set(name, enabled);
         }
-        let compiler = wesl::Compiler::new_with_resolver(compiler_options, input.resolver);
+        let resolver = SharedPackages(input.resolver);
+        let compiler = wesl::Compiler::new_with_resolver(compiler_options, &resolver);
         for path in &input.modules {
             linked.push((index, path.to_string(), link(&compiler, path)));
         }
