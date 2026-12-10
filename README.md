@@ -4,7 +4,7 @@ niffer is an experimental testing framework for WESL shaders. Write tests
 alongside your shader code and run them on a GPU, with support for testing
 different workgroup sizes and feature combinations.
 
-**Stability:** `niffer` is a custom development tool and will never get a 1.0 stable release. It will eventaully be retired and replaced with [wesl-test](https://wesl-lang.dev/docs/wgsl-test). 
+**Stability:** `niffer` is a custom development tool and will never get a 1.0 stable release. It will eventaully be retired and replaced with [wgsl-test](https://wesl-lang.dev/docs/wgsl-test). 
 
 ## Get started
 
