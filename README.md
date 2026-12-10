@@ -13,6 +13,8 @@ Choose `niffer` when you need these features. This also doubles as a list for wh
  - Expect values for i32, bool, matrices and arrays
  - Lane tests across workgroup sizes and modes
  - Setup dispatches and shared buffers
+ - Buffers sized and filled from literals
+ - Failure output shows the actual value and expected value
 
 ## Get started
 
