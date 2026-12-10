@@ -164,9 +164,9 @@ Every test at every configuration ends in one of four states:
   run it at an optional size, or the GPU lacks subgroup support the mode needs.
   Skips are summarized by reason; `--verbose` lists each one.
 
-Failures, errors, and compilation errors produce a nonzero exit status. Skipped
-tests and an empty filter selection do not. Review the skips and counts to
-confirm which tests actually ran.
+Failures, errors, and compilation errors produce a nonzero exit status. A run
+with only passed or skipped tests, including an empty filter selection, succeeds.
+Review the skips and counts to confirm which tests actually ran.
 
 ### Export WGSL
 
@@ -178,10 +178,9 @@ Each mode and test module gets one file, shared by all workgroup sizes. For
 example, module `package::math::div` in mode `default` is saved as
 `default/package/math/div.wgsl`. Files include the shader code and entry points
 for tests and setup steps. To run an exported workgroup test, supply its size
-through the generated `override`, which has no default value. The export does
-not include configured override values, workgroup sizes, buffer allocation
-settings, or setup execution order; supply these separately when running the
-shader outside niffer.
+through the generated `override`, which has no default value. Supply configured
+override values, workgroup sizes, buffer allocation settings, and setup execution
+order separately when running the shader outside niffer.
 
 ### Select a GPU
 
@@ -220,8 +219,8 @@ If neither provides a name, set `[library] name`. Invalid manifests are errors
 when niffer reads them.
 
 Within tests, `package::` refers to test modules. Import library code with its
-library name, and list other libraries under `[packages]`. Dependencies from
-`wesl.toml` are not loaded automatically.
+library name, and list all dependencies under `[packages]`, including those
+declared in `wesl.toml`.
 
 ### Choose workgroup sizes and modes
 
@@ -264,7 +263,7 @@ See the [Examples](https://github.com/phayes/niffer/tree/master/examples) direct
 
 niffer also comes with a rust API for using niffer within your own rust projects. 
 
-Compiling tests needs no GPU; only running them does.
+Running tests requires a GPU. Compilation runs on the CPU.
 
 Until niffer is released to crates.io, you can access these docs with:
 

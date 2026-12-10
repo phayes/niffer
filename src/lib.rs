@@ -1,7 +1,7 @@
 //! Test WESL shader functions on a GPU and see which results differ from expectations.
 //!
-//! Write tests as ordinary WESL functions with expected return values. Only
-//! running tests needs a GPU; compiling and inspecting them does not.
+//! Write tests as ordinary WESL functions with expected return values. Running
+//! tests requires a GPU. Compilation and inspection run on the CPU.
 //!
 //! - [Write shader tests](#writing-shader-tests): signatures, expectations,
 //!   floating-point comparisons, and workgroups.
@@ -25,8 +25,8 @@
 //!
 //! Start each test function name with `test_` and add `@expects(...)` to state
 //! its expected return value. Use other names for helper functions and leave
-//! off the expectation attribute. Imported functions can be called from tests;
-//! they are not discovered as additional tests.
+//! off the expectation attribute. Tests can call imported functions. Discovery
+//! selects test functions declared in each test module.
 //!
 //! ```wesl
 //! fn round_up(value: u32, multiple: u32) -> u32 {
@@ -143,7 +143,7 @@
 //!
 //! - Include size one and odd sizes to exercise boundary cases.
 //! - Have all participating lanes reach operations such as
-//!   `workgroupBarrier()`; do not place them inside `if lane == 0u`.
+//!   `workgroupBarrier()`, including when the call is inside a branch.
 //! - Each test starts with fresh private and workgroup memory. To test reuse
 //!   of temporary storage, call the operation repeatedly within one test.
 //!
@@ -243,15 +243,15 @@
 //!   `@buffer` or `@buffer_view`. A view must name a variable with a `@buffer`.
 //! - Use group 1 for storage; group 0 is reserved for test results. Give each
 //!   variable its own binding number, including views of the same buffer.
-//! - Do not use the same buffer through both read-write and read-only bindings
-//!   in one dispatch. Use separate setup and test steps instead.
-//! - Size buffers for every configured workgroup size. The word count is fixed;
-//!   it does not grow with the number of lanes.
+//! - Use separate setup and test dispatches to access the same buffer through
+//!   read-write and read-only bindings.
+//! - Size buffers for every configured workgroup size. The word count is fixed
+//!   across all lane counts.
 //!
 //! Invalid declarations fail during compilation. GPU limit checks include
 //! each buffer and the largest workgroup memory requirement across all steps.
-//! Every dispatch runs one workgroup; this does not test contention between
-//! multiple workgroups running at once.
+//! Every dispatch runs one workgroup. Testing contention between concurrent
+//! workgroups requires a separate harness that dispatches multiple workgroups.
 //!
 //! # Compiling and running from Rust
 //!
@@ -321,13 +321,14 @@
 //! - **[`Status::Skipped`]:** the test was not run; the [`SkipReason`] says why.
 //!
 //! Call [`TestReport::is_success`] or [`SuiteReport::is_success`] to check
-//! that nothing failed or errored. Skipped tests do not count against success.
+//! that every outcome is passed or skipped.
 //!
 //! Errors that prevent tests from running are returned separately from reports.
 //! [`compile()`] and [`Suite::compile`] return a [`CompileError`] if compilation
-//! fails; neither returns a partial suite. The error identifies invalid settings,
-//! shader or test declaration problems, modules with no tests enabled in any
-//! mode, or configured overrides with no matching declaration in any mode.
+//! fails. A compiled suite is returned only on success. The error identifies
+//! invalid settings, shader or test declaration problems, modules with no tests
+//! enabled in any mode, or configured overrides with no matching declaration
+//! in any mode.
 //! For module failures, display the error to see grouped messages with the
 //! affected modules and modes, or inspect [`CompileError::Modules`] for the
 //! first problem in each failing module and mode. Unmatched override references
@@ -341,7 +342,7 @@
 //! one column at a time. To display a vector or array index, or a matrix column
 //! and row, call `outcome.expected.shape.component(failure.index)`
 //! (see [`ValueShape::component`]).
-//! Counts refer to test/configuration pairs, not individual lanes.
+//! Counts refer to test/configuration pairs.
 //!
 //! A successful report can be empty or fully skipped. Review which tests ran
 //! and why others were skipped. Tests removed with [`TestPlan::retain`] do not

@@ -27,8 +27,8 @@ fn test_clear_low_bits() -> vec2<bool> {
     );
 }
 
-// Tests can call ordinary helper functions. Without the test_ prefix, this
-// least-common-multiple helper is not run as a test itself.
+// Tests can call ordinary helper functions. This least-common-multiple helper
+// runs when test_lcm_helper calls it.
 fn lcm(a: u32, b: u32) -> u32 {
     return a / gcd(a, b) * b;
 }

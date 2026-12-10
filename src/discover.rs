@@ -25,8 +25,7 @@ pub enum ScanError {
         #[source]
         source: io::Error,
     },
-    /// A symbolic link was encountered at the supplied path. Scanning rejects
-    /// links rather than following or silently ignoring them.
+    /// Scanning rejected a symbolic link at the supplied path.
     #[error("symlinks are not supported: {}", .0.display())]
     Symlink(PathBuf),
     /// A test file cannot be given a valid WESL module name from its relative path.

@@ -65,7 +65,7 @@ impl Runner {
     /// Creates a runner from a device and its matching queue.
     ///
     /// Enable `wgpu::Features::SUBGROUP` on the device if your plans require it.
-    /// This runner cannot report adapter details through [`Self::adapter_info`].
+    /// [`Self::adapter_info`] returns `None` for this runner.
     pub fn from_device(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         Self {
             device,
@@ -93,8 +93,8 @@ impl Runner {
     ///
     /// Checks subgroup support, lane count, shared workgroup memory (including
     /// setup steps), and storage and result buffer sizes without running GPU work.
-    /// Passing this check does not guarantee execution will succeed: [`Self::run`]
-    /// also validates the shader and creates its GPU resources.
+    /// [`Self::run`] also validates the shader and creates its GPU resources;
+    /// either step may fail after this check passes.
     ///
     /// # Errors
     ///
@@ -151,7 +151,7 @@ impl Runner {
     }
 
     /// Attempts every test in `plan` and returns one outcome per test, in plan order.
-    /// Execution errors are recorded in the report rather than returned separately.
+    /// Execution errors are recorded in the report.
     ///
     /// Each [`TestOutcome::status`] says what happened to that test:
     ///
@@ -502,7 +502,7 @@ impl Runner {
         }
 
         // Record the GPU work and copy its results into CPU-readable buffers.
-        // Report commands the device rejects as an error rather than a panic.
+        // Report commands the device rejects as an error.
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
@@ -569,7 +569,7 @@ impl Runner {
 type DispatchResult = std::result::Result<Vec<u32>, String>;
 
 // Close a validation error scope and return any error it captured.
-// This waits for the error report, not for GPU execution to finish.
+// This waits for the error report. Wait for GPU completion separately.
 // Create and close the scope on the same thread.
 fn pop_error(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
     pollster::block_on(scope.pop())
@@ -847,8 +847,8 @@ mod tests {
         .remove(0)
         .1;
         let test = &plan.tests()[0];
-        // The setup step's 256-byte array, not the test's 16-byte one, sets
-        // the requirement, since each step is its own dispatch.
+        // The setup step's 256-byte array sets the requirement because it is
+        // the largest array across the separate dispatches.
         assert_eq!(test.workgroup_storage_bytes(), 256);
         assert_eq!(test.storage_buffer_bytes(), vec![4000]);
         let mut limits = wgpu::Limits {

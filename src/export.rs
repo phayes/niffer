@@ -32,9 +32,9 @@ pub struct ExportError {
 /// steps. To run an exported workgroup test, supply its size through the
 /// generated `override`, which has no default value.
 ///
-/// The export does not include configured override values, workgroup sizes,
-/// buffer allocation settings, or setup execution order. These must be
-/// supplied separately when running the shader outside niffer.
+/// Supply configured override values, workgroup sizes, buffer allocation
+/// settings, and setup execution order separately when running the shader
+/// outside niffer.
 ///
 /// # Destination
 ///

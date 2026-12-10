@@ -6,8 +6,8 @@ const MAX_LANES: u32 = 256u;
 var<workgroup> scan_scratch: array<u32, MAX_LANES>;
 
 // Adds the values from lane 0 through this lane, including this lane's value.
-// All lanes must call this together, each passing its own index; do not call
-// it from a branch that only some lanes take.
+// All lanes must call this together, each passing its own index. Any branch
+// containing the call must be taken by every lane.
 public fn inclusive_scan(lane: u32, value: u32) -> u32 {
     scan_scratch[lane] = value;
     workgroupBarrier();

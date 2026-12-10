@@ -214,7 +214,7 @@ impl TestOutcome {
 /// One outcome for every test in a plan, in plan order.
 ///
 /// A function tested with several configurations has a separate outcome for
-/// each. Counts refer to these outcomes, not individual lanes or components.
+/// each. Counts refer to these outcomes.
 /// See [`crate::Runner::run`] for an example of handling failures.
 #[derive(Clone, Debug, Default)]
 pub struct TestReport {
@@ -238,8 +238,8 @@ impl TestReport {
     pub fn skipped(&self) -> usize {
         self.count(|status| matches!(status, Status::Skipped(_)))
     }
-    /// Whether no test failed or errored. Skipped tests do not count against
-    /// success, so this is true for an empty or fully skipped report.
+    /// Whether every outcome is passed or skipped. This is also true for an
+    /// empty report.
     pub fn is_success(&self) -> bool {
         self.failed() == 0 && self.errored() == 0
     }

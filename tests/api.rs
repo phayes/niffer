@@ -167,8 +167,7 @@ fn invalid_expectations_and_signatures_fail_during_compilation() {
         let error = module_error(compile(source).unwrap_err());
         assert_eq!(error.module, "package::tests");
     }
-    // Valid helper functions are not tests. With no test_ function in any mode,
-    // compilation reports Untested rather than a shader declaration error.
+    // A module containing only helper functions produces an Untested error.
     assert_eq!(
         compile("fn helper() -> bool { return true; }").unwrap_err(),
         niffer::CompileError::Untested(vec!["package::tests".into()])
@@ -958,8 +957,8 @@ fn errors_found_after_parsing_report_their_attribute_or_test() {
 
 #[test]
 fn builtin_context_is_forwarded_without_library_specific_names() {
-    // Compilation-only fixture: the expectation is deliberately not a GPU
-    // correctness assertion. Check feature gating and harness wiring below.
+    // This compilation fixture uses a placeholder expectation. The assertions
+    // below check feature gating and harness wiring.
     let source = "struct Inputs {
         @builtin(local_invocation_index) index: u32,
         @if(subgroups) @builtin(subgroup_id) group: u32,

@@ -78,9 +78,9 @@ impl Default for Suite {
 /// A collection of test plans returned by [`compile()`] or [`Suite::compile`],
 /// one for each requested shader mode.
 ///
-/// The tests have been compiled but have not run. Inspect the plans without a
-/// GPU, or pass a [`Runner`] and a [`Filter`] to [`Self::run`] to execute them
-/// and collect results across all modes.
+/// The compiled tests are ready for execution. Inspect the plans on the CPU,
+/// or pass a [`Runner`] and a [`Filter`] to [`Self::run`] to execute them on a
+/// GPU and collect results across all modes.
 #[derive(Clone, Debug)]
 pub struct CompiledSuite {
     /// Each mode paired with its compiled tests, in the order supplied for
@@ -177,8 +177,8 @@ impl SuiteReport {
         self.modes.iter().map(|mode| mode.report.skipped()).sum()
     }
 
-    /// Returns true if no test failed or errored, even if no tests ran.
-    /// Skipped tests do not count against success.
+    /// Returns true if every outcome is passed or skipped, including when no
+    /// tests ran.
     pub fn is_success(&self) -> bool {
         self.failed() == 0 && self.errored() == 0
     }
@@ -193,8 +193,8 @@ impl Suite {
     /// in at least one mode. Supply source text and imports through `input`'s
     /// resolver, then call [`CompiledSuite::run`] on the result to execute tests.
     ///
-    /// Optional sizes must compile successfully too. They allow tests to be
-    /// skipped for device limits at execution time, not for compilation errors.
+    /// Optional sizes must compile successfully too. Tests at these sizes are
+    /// skipped when they exceed device limits checked before execution.
     ///
     /// # Errors
     ///

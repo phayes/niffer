@@ -6,15 +6,15 @@ use crate::TestId;
 /// `package::math::div::test_rounds_up`. Both `math::div` and `rounds_up`
 /// match this name.
 ///
-/// - Patterns are case-sensitive text, not regular expressions. The `package`
+/// - Patterns are case-sensitive literal substrings. The `package`
 ///   prefix is part of every CLI test name, so both `package` and `age` match
 ///   every CLI test. A pattern such as `::stats` matches `package::stats` as
 ///   well as `package::geom::stats`.
 /// - Any matching pattern selects the test; an empty list selects all tests.
-/// - Configuration labels such as `workgroup_size=8` are excluded, so filters
-///   cannot select individual configurations.
+/// - A matching test is selected across all configurations, regardless of labels
+///   such as `workgroup_size=8`.
 ///
-/// This example matches the module path, but not the configuration label:
+/// This example shows filtering by the full test name:
 ///
 /// ```
 /// use niffer::{Filter, TestId};

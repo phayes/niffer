@@ -69,7 +69,7 @@ pub struct ModuleError {
     pub diagnostic: String,
     /// Where to look for the problem in the original WESL source, if known.
     /// Attribute errors can point to the attribute. Shader errors point to
-    /// the start of the containing declaration, not the exact expression.
+    /// the start of the containing declaration.
     /// A missing `@expects` or an error in generated test code points to
     /// the test declaration.
     pub location: Option<SourceLocation>,
@@ -88,7 +88,7 @@ pub struct SourceLocation {
     pub declaration: String,
     /// Line number in the source, starting at 1.
     pub line: usize,
-    /// Column number, starting at 1 and counting Unicode characters rather than bytes.
+    /// Column number, starting at 1 and counting Unicode characters.
     pub column: usize,
 }
 
@@ -114,13 +114,13 @@ pub enum CompileError {
         /// test module or its imports across all modes. Check their module
         /// paths, constant names, and the declarations' `@if` conditions.
         ///
-        /// An empty list does not always mean every reference matched: none
-        /// are reported if a failure prevented checking any module in any mode.
+        /// The list is also empty if a failure prevented checking any module
+        /// in any mode.
         unresolved: Vec<UnresolvedOverride>,
     },
-    /// Input module names, in input order, with no `test_` functions enabled
-    /// in any configured mode. Add tests or adjust the modes' `@if` flags to
-    /// include existing tests. Imported test functions do not count.
+    /// Input module names, in input order, with no locally declared `test_`
+    /// functions enabled in any configured mode. Add tests or adjust the modes'
+    /// `@if` flags to include existing tests.
     #[error("test module(s) {0:?} have no test_ functions under any mode")]
     Untested(Vec<String>),
     /// Compilation otherwise succeeded, but these configured override
@@ -265,8 +265,7 @@ impl wesl::resolver::Resolver for SharedPackages<'_> {
 /// - [`CompileError::UnresolvedOverrides`]: a configured override reference
 ///   has no matching declaration in any mode.
 ///
-/// Compilation does not check whether a GPU can run the tests. Use
-/// [`crate::Runner::check_limits`] to check each planned test's device requirements,
+/// Use [`crate::Runner::check_limits`] to check each planned test's device requirements,
 /// or run the suite and inspect its report for errors and skips.
 pub fn compile(
     input: &TestInput<'_>,
@@ -367,7 +366,7 @@ pub fn compile(
 
 // Collect references with no match in any group, preserving first-seen order.
 // Each group records `None` for a match or a reason for a failure. If a module
-// was found in any group, report the missing name rather than a missing module.
+// was found in any group, report the missing name.
 fn unresolved_overrides<'a>(
     groups: impl IntoIterator<Item = &'a [(OverrideRef, Option<UnresolvedReason>)]>,
 ) -> Vec<UnresolvedOverride> {
@@ -1444,8 +1443,8 @@ fn plan_module(
     let sources = &linked_module.sources;
 
     // Find the test storage variables. Group 0 belongs to the harness's
-    // results, and each variable needs its own binding so `@buffer_view`
-    // rather than a shared binding expresses two views of one buffer.
+    // results, and each variable needs its own binding. Use `@buffer_view`
+    // to express two views of one buffer.
     let mut storage: BTreeMap<String, u32> = BTreeMap::new();
     let mut bindings = BTreeSet::new();
     for (_, variable) in module.global_variables.iter() {
@@ -1865,11 +1864,11 @@ fn harness(cases: &[Case], linked: &str) -> Harness {
     }
 }
 
-// Source label for error excerpts from generated WGSL, not a file on disk.
+// Source label for error excerpts from generated WGSL.
 const GENERATED_WGSL: &str = "<generated WGSL>";
 
 /// Parses WGSL source into a module without validating it.
-/// Syntax errors include the parser's message and notes, but no source excerpt.
+/// Syntax errors contain only the parser's message and notes.
 pub(super) fn parse(source: &str) -> Result<naga::Module> {
     naga::front::wgsl::parse_str(source).map_err(|error| {
         let notes: String = error.notes().map(|note| format!("; {note}")).collect();

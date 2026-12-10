@@ -41,9 +41,9 @@
 //! If neither manifest provides a name, set `[library] name`. Files that niffer
 //! reads must be valid, including `package.json` when used for name lookup.
 //!
-//! Within tests, `package::` refers to test modules, so it cannot be a library
-//! name. Other import names must also be unique. List dependencies under
-//! `[packages]`; dependencies from `wesl.toml` are not loaded automatically.
+//! Within tests, `package::` is reserved for test modules. Choose a unique name
+//! for each library import. List all dependencies under `[packages]`, including
+//! those declared in `wesl.toml`.
 //!
 //! # Test discovery
 //!
@@ -78,8 +78,8 @@
 //! - **`optional_sizes`:** additional lane counts to try on the GPU. Exceeding
 //!   a resource limit checked before execution skips the test; other GPU errors
 //!   still count as errors. Set `[]` to disable optional sizes.
-//! - Both lists must compile successfully. Compilation needs no GPU and does
-//!   not check whether the sizes fit your device.
+//! - Both lists must compile successfully. Compilation runs on the CPU; device
+//!   limits are checked before GPU execution.
 //! - All sizes must be positive and unique across both lists.
 //!
 //! Tests with no arguments run once per mode, with a single lane.
@@ -288,7 +288,6 @@ impl Project {
     /// - `niffer.toml` contains unknown keys or invalid size override paths.
     /// - Import names are duplicated or use the reserved name `package`.
     ///
-    /// Loading does not discover tests or validate the suite for compilation.
     /// Call [`Self::test_files`] to find test sources, then [`Suite::compile`]
     /// to validate the suite settings and compile the tests before execution.
     pub fn load(dir: &Path) -> Result<Self, ConfigError> {

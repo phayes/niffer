@@ -7,7 +7,6 @@ use wesl::{resolver::Resolver, syntax::ModulePath};
 /// Supply the module that declares the constant and its name in that module.
 /// For example, use `mylib::context::WORKGROUP_SIZE` for a library constant,
 /// or `package::math::SIZE` for one declared in the test module `package::math`.
-/// A module that merely imports the constant is not its declaring module.
 ///
 /// ```
 /// use niffer::OverrideRef;
@@ -169,7 +168,7 @@ pub struct Mode {
     pub name: String,
     /// Flags that select code guarded by WESL `@if` conditions. For example,
     /// `("extra", true)` includes code marked `@if(extra)`.
-    /// These flags do not enable GPU capabilities; see [`Self::enable_subgroups`].
+    /// Enable GPU subgroup capabilities separately with [`Self::enable_subgroups`].
     pub features: BTreeMap<String, bool>,
     /// Allows this mode's shaders to use subgroup operations, which coordinate
     /// smaller groups of GPU lanes within a workgroup. Defaults to `false`.

@@ -94,8 +94,8 @@ impl PlannedTest {
     ///
     /// Workgroup sizes are supplied separately through a generated `override`
     /// with no default value. The runner sets it to [`Self::workgroup_size`].
-    /// This override is not included in [`Self::constants`], so those constants
-    /// alone are not enough to run a workgroup test outside the runner.
+    /// Supply this override in addition to [`Self::constants`] when running a
+    /// workgroup test outside the runner.
     pub fn wgsl(&self) -> &str {
         &self.wgsl
     }
@@ -110,7 +110,7 @@ impl PlannedTest {
         &self.constants
     }
     /// Returns each `@buffer` allocation's size in bytes, in declaration order.
-    /// Views share their source allocation and do not add another entry.
+    /// Each source allocation has one entry, shared by all its views.
     /// Empty for tests without storage buffers.
     pub fn storage_buffer_bytes(&self) -> Vec<u64> {
         self.buffers
