@@ -207,6 +207,7 @@ suffix = ".test.wesl"
 
 [packages]
 otherlib = "vendor/otherlib/shaders"
+workgroup = { cargo = "workgroup" }
 ```
 
 The library name is the import prefix, such as `mylib` in `mylib::math`.
@@ -222,6 +223,14 @@ when niffer reads them.
 Within tests, `package::` refers to test modules. Import library code with its
 library name, and list other libraries under `[packages]`. Dependencies from
 `wesl.toml` are not loaded automatically.
+
+Each `[packages]` entry is either a directory of shader sources or a Cargo
+package, written `{ cargo = "crate-name" }`. For a Cargo package, niffer runs
+`cargo metadata` in the project directory, finds that package among the
+project's dependencies, and uses the `root` from its `wesl.toml`, or its
+`shaders` directory when it has no `wesl.toml`. Add the crate to your
+`Cargo.toml` dependencies first. This keeps `niffer.toml` free of paths into
+Cargo's download cache, so it can be committed.
 
 ### Choose workgroup sizes and modes
 
