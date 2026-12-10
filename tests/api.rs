@@ -1724,4 +1724,148 @@ fn a_package_imported_by_the_library_and_the_test_is_one_package() {
     };
     let compiled = niffer::compile(&input, &CompileOptions::default()).unwrap();
     assert_eq!(compiled.tests(), 1);
+
+    // `compile_modules` must also treat the library's dependency and the
+    // shader's direct import as the same package, so their types agree.
+    write(
+        "consumers/probe.wesl",
+        "import mylib::use::value_of;\nimport dep::thing::make;\n\
+         @group(0) @binding(0) var<storage, read_write> out: u32;\n\
+         @compute @workgroup_size(1) fn main() { out = value_of(make()); }\n",
+    );
+    let shaders =
+        niffer::TestFiles::scan_shaders(&[root.path().join("consumers")], ".test.wesl").unwrap();
+    let modules = shaders.modules();
+    router.mount_resolver(niffer::TestFiles::ROOT.parse().unwrap(), shaders);
+    let input = TestInput {
+        resolver: &router,
+        modules,
+    };
+    let compiled = niffer::compile_modules(&input, &[Mode::new("default")]).unwrap();
+    assert!(compiled[0].result.is_ok(), "{:?}", compiled[0].result);
+}
+
+// Compile an in-memory shader as `package::shader` in each supplied mode.
+fn compile_shader(source: &str, modes: &[Mode]) -> Vec<niffer::CompiledModule> {
+    let mut resolver = VirtualResolver::new();
+    let path: wesl::syntax::ModulePath = "package::shader".parse().unwrap();
+    resolver.add_module(path.clone(), source.to_owned().into());
+    niffer::compile_modules(
+        &TestInput {
+            resolver: &resolver,
+            modules: vec![path],
+        },
+        modes,
+    )
+    .unwrap()
+}
+
+#[test]
+fn compiled_shaders_keep_entry_points_and_unset_overrides() {
+    // An ordinary shader can keep GPU resources, multiple entry points, and
+    // an override whose value will be supplied when a pipeline is created.
+    let source = "
+        override SIZE: u32;
+        @group(0) @binding(0) var<storage, read_write> total: u32;
+        var<workgroup> scratch: array<u32, SIZE>;
+        @compute @workgroup_size(SIZE)
+        fn main(@builtin(local_invocation_index) lane: u32) {
+            scratch[lane] = lane;
+            workgroupBarrier();
+            if lane == 0u { total = scratch[SIZE - 1u]; }
+        }
+        @fragment fn shade() -> @location(0) vec4f { return vec4f(1.0); }
+    ";
+    let compiled = compile_shader(source, &[Mode::new("default")]);
+    assert_eq!(compiled.len(), 1);
+    assert_eq!(
+        (compiled[0].mode.as_str(), compiled[0].module.as_str()),
+        ("default", "package::shader")
+    );
+    let wgsl = compiled[0]
+        .result
+        .as_ref()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let module = niffer::wgpu::naga::front::wgsl::parse_str(wgsl).unwrap();
+    let entry_points: Vec<_> = module
+        .entry_points
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(entry_points, ["main", "shade"]);
+}
+
+#[test]
+fn compiled_shaders_validate_subgroups_only_in_modes_that_enable_them() {
+    let source = "
+        @group(0) @binding(0) var<storage, read_write> total: u32;
+        @compute @workgroup_size(32)
+        fn main(@builtin(local_invocation_index) lane: u32) {
+            let sum = subgroupAdd(lane);
+            if lane == 0u { total = sum; }
+        }
+    ";
+    let mut subgroups = Mode::new("subgroups");
+    subgroups.enable_subgroups = true;
+    let compiled = compile_shader(source, &[Mode::new("plain"), subgroups]);
+    let modes: Vec<_> = compiled.iter().map(|c| c.mode.as_str()).collect();
+    assert_eq!(modes, ["plain", "subgroups"]);
+    let error = compiled[0].result.as_ref().unwrap_err();
+    assert_eq!(
+        (error.mode.as_str(), error.module.as_str()),
+        ("plain", "package::shader")
+    );
+    assert!(
+        error.diagnostic.contains("Naga validation failed"),
+        "{error}"
+    );
+    // Locate the subgroup error at `main` in the original shader source.
+    let location = error.location.as_ref().expect("a source location");
+    assert_eq!((location.declaration.as_str(), location.line), ("main", 3));
+    assert!(compiled[1].result.is_ok(), "{:?}", compiled[1].result);
+}
+
+#[test]
+fn compiled_shaders_use_each_modes_features() {
+    // Enabling the `broken` feature includes a function with an undefined name.
+    let source = "
+        @if(broken) fn bad() -> u32 { return missing_value; }
+        @compute @workgroup_size(1) fn main() {}
+    ";
+    let compiled = compile_shader(
+        source,
+        &[
+            mode("ok", &[("broken", false)]),
+            mode("bad", &[("broken", true)]),
+        ],
+    );
+    assert!(compiled[0].result.is_ok(), "{:?}", compiled[0].result);
+    let error = compiled[1].result.as_ref().unwrap_err();
+    assert!(error.diagnostic.contains("missing_value"), "{error}");
+}
+
+#[test]
+fn compiling_shaders_needs_modules_and_valid_modes() {
+    let resolver = VirtualResolver::new();
+    let invalid = |modules: Vec<&str>, modes: &[Mode]| {
+        let input = TestInput {
+            resolver: &resolver,
+            modules: modules.iter().map(|m| m.parse().unwrap()).collect(),
+        };
+        matches!(
+            niffer::compile_modules(&input, modes),
+            Err(niffer::CompileError::Invalid(_))
+        )
+    };
+    let default = [Mode::new("default")];
+    assert!(invalid(Vec::new(), &default));
+    assert!(invalid(vec!["package::a"], &[]));
+    assert!(invalid(vec!["package::a", "package::a"], &default));
+    assert!(invalid(
+        vec!["package::a"],
+        &[Mode::new("x"), Mode::new("x")]
+    ));
+    // A valid module path that cannot be resolved yields a module result
+    // containing an error, rather than rejecting the whole request.
+    assert!(!invalid(vec!["package::a"], &default));
 }

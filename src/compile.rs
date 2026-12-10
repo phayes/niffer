@@ -274,23 +274,7 @@ pub fn compile(
 ) -> Result<CompiledSuite, CompileError> {
     validate_options(input, options).map_err(|e| CompileError::Invalid(format!("{e:#}")))?;
 
-    // Resolve each module and its imports using the mode's feature flags.
-    // Keep resolver calls sequential: resolvers need not support concurrent access.
-    let mut linked = Vec::new();
-    for (index, mode) in options.modes.iter().enumerate() {
-        let mut compiler_options = wesl::CompileOptions {
-            keep_main: true,
-            ..Default::default()
-        };
-        for (name, &enabled) in &mode.features {
-            compiler_options.features.set(name, enabled);
-        }
-        let resolver = SharedPackages(input.resolver);
-        let compiler = wesl::Compiler::new_with_resolver(compiler_options, &resolver);
-        for path in &input.modules {
-            linked.push((index, path.to_string(), link(&compiler, path)));
-        }
-    }
+    let linked = link_all(input, &options.modes);
 
     // Compile the resolved modules in parallel; this stage no longer calls
     // the resolver. Collect results in the original mode and module order.
@@ -337,14 +321,7 @@ pub fn compile(
                 }
                 plans[index].1.tests.extend(tests);
             }
-            Err(error) => errors.push(ModuleError {
-                mode: options.modes[index].name.clone(),
-                module,
-                diagnostic: format!("{error:#}"),
-                location: error
-                    .downcast_ref::<Located>()
-                    .map(|located| located.location.clone()),
-            }),
+            Err(error) => errors.push(module_error(&options.modes[index], module, error)),
         }
     }
     if !errors.is_empty() {
@@ -363,6 +340,112 @@ pub fn compile(
         return Err(CompileError::UnresolvedOverrides(unresolved));
     }
     Ok(CompiledSuite { plans })
+}
+
+// Resolve imports with each mode's feature flags, retaining shader entry points.
+// Results follow mode order, then input module order. Resolve sequentially because
+// resolvers are not required to support concurrent calls.
+fn link_all(input: &TestInput<'_>, modes: &[Mode]) -> Vec<(usize, String, Result<Linked>)> {
+    let mut linked = Vec::new();
+    for (index, mode) in modes.iter().enumerate() {
+        let mut compiler_options = wesl::CompileOptions {
+            keep_main: true,
+            ..Default::default()
+        };
+        for (name, &enabled) in &mode.features {
+            compiler_options.features.set(name, enabled);
+        }
+        let resolver = SharedPackages(input.resolver);
+        let compiler = wesl::Compiler::new_with_resolver(compiler_options, &resolver);
+        for path in &input.modules {
+            linked.push((index, path.to_string(), link(&compiler, path)));
+        }
+    }
+    linked
+}
+
+// Attach the mode and module name to a diagnostic, preserving its source location.
+fn module_error(mode: &Mode, module: String, error: anyhow::Error) -> ModuleError {
+    ModuleError {
+        mode: mode.name.clone(),
+        module,
+        diagnostic: format!("{error:#}"),
+        location: error
+            .downcast_ref::<Located>()
+            .map(|located| located.location.clone()),
+    }
+}
+
+/// The result of compiling one shader module in one mode with [`compile_modules`].
+#[derive(Clone, Debug)]
+pub struct CompiledModule {
+    /// Name of the mode used for this compilation, from [`Mode::name`].
+    pub mode: String,
+    /// Path of the input module, such as `package::shaders::blur`.
+    pub module: String,
+    /// Validated WGSL containing the module and its imports, or the first
+    /// compilation error for this module and mode. Errors may originate in
+    /// imported code; [`ModuleError::module`] identifies the input module.
+    pub result: Result<Arc<str>, ModuleError>,
+}
+
+/// Checks shaders without running them or requiring test functions.
+/// Use this to check example programs or other shaders that import your library.
+/// No GPU is needed.
+///
+/// Each input module is compiled with its imports in every supplied mode.
+/// The mode's feature flags control WESL `@if` declarations. Shader entry
+/// points (the functions called by the GPU) are preserved. Naga checks the
+/// resulting WGSL, allowing subgroup operations only when
+/// [`Mode::enable_subgroups`] is true.
+///
+/// Shader `override` constants keep their declared defaults. Constants without
+/// defaults remain unset; supply their values when creating a GPU pipeline.
+/// Test attributes such as `@expects` are not used to create or run tests.
+///
+/// Returns one [`CompiledModule`] per mode and input module, in that order.
+/// Compilation failures do not stop other modules from being checked: inspect
+/// every [`CompiledModule::result`] to determine whether all shaders passed.
+///
+/// # Errors
+///
+/// Returns [`CompileError::Invalid`] if the module list or mode list is empty,
+/// a module is listed twice, or mode names are empty or duplicated. Shader
+/// compilation errors are returned inside the individual module results.
+pub fn compile_modules(
+    input: &TestInput<'_>,
+    modes: &[Mode],
+) -> Result<Vec<CompiledModule>, CompileError> {
+    validate_input(input, modes).map_err(|e| CompileError::Invalid(format!("{e:#}")))?;
+    Ok(link_all(input, modes)
+        .into_par_iter()
+        .map(|(index, module, linked)| {
+            let mode = &modes[index];
+            let result = linked
+                .and_then(|linked| validate_linked(&linked, mode))
+                .map_err(|error| module_error(mode, module.clone(), error));
+            CompiledModule {
+                mode: mode.name.clone(),
+                module,
+                result,
+            }
+        })
+        .collect())
+}
+
+// Generate WGSL and validate it with the mode's subgroup setting. Return the
+// WGSL on success, or an error with the original WESL location when available.
+fn validate_linked(linked_module: &Linked, mode: &Mode) -> Result<Arc<str>> {
+    let linked = LinkedSource::new(&linked_module.syntax);
+    let mapping = SourceMapping {
+        linked: &linked,
+        sources: &linked_module.sources,
+        roots: &linked_module.roots,
+        harness: None,
+    };
+    let module = parse_mapped(&linked.text, &mapping)?;
+    validate_mapped(&module, &linked.text, mode.enable_subgroups, &mapping)?;
+    Ok(linked.text.into())
 }
 
 // Collect references with no match in any group, preserving first-seen order.
@@ -612,11 +695,14 @@ impl SourceMapping<'_> {
         located(location, rendered)
     }
 
-    // Finds the test declaration for a generated test or setup entry point.
-    // Returns None if the name is unknown or the source location is unavailable.
+    // Locate the original declaration behind an entry point. Generated test and
+    // setup entry points map to their test; ordinary shaders map to their own
+    // entry point. Return None when no source location is available.
     fn locate_entry_point(&self, name: &str) -> Option<SourceLocation> {
-        let entry = self
-            .harness?
+        let Some(harness) = self.harness else {
+            return test_location(self.sources, self.roots, name);
+        };
+        let entry = harness
             .tests
             .iter()
             .find(|entry| entry.entry_point == name || entry.setup.iter().any(|s| s == name))?;
@@ -730,23 +816,7 @@ fn link<R: wesl::resolver::Resolver>(
 }
 
 fn validate_options(input: &TestInput<'_>, options: &CompileOptions) -> Result<()> {
-    ensure!(!input.modules.is_empty(), "no test modules supplied");
-    ensure!(!options.modes.is_empty(), "a suite needs at least one mode");
-    let mut modes = BTreeSet::new();
-    for mode in &options.modes {
-        ensure!(
-            !mode.name.is_empty() && modes.insert(&mode.name),
-            "mode names must be nonempty and unique: {:?}",
-            mode.name
-        );
-    }
-    let mut modules = BTreeSet::new();
-    for module in &input.modules {
-        ensure!(
-            modules.insert(module.to_string()),
-            "duplicate test module {module}"
-        );
-    }
+    validate_input(input, &options.modes)?;
     ensure!(
         options.invocation.workgroup_size == 1,
         "invocation configuration must have workgroup size 1"
@@ -772,6 +842,29 @@ fn validate_options(input: &TestInput<'_>, options: &CompileOptions) -> Result<(
                 .iter()
                 .all(|(_, value)| !matches!(value, ScalarValue::F32(v) if !v.is_finite())),
             "pipeline overrides must be finite"
+        );
+    }
+    Ok(())
+}
+
+// Check the input rules shared by test and shader compilation: nonempty lists,
+// no repeated module paths, and nonempty, unique mode names.
+fn validate_input(input: &TestInput<'_>, modes: &[Mode]) -> Result<()> {
+    ensure!(!input.modules.is_empty(), "no modules supplied");
+    ensure!(!modes.is_empty(), "a suite needs at least one mode");
+    let mut names = BTreeSet::new();
+    for mode in modes {
+        ensure!(
+            !mode.name.is_empty() && names.insert(&mode.name),
+            "mode names must be nonempty and unique: {:?}",
+            mode.name
+        );
+    }
+    let mut modules = BTreeSet::new();
+    for module in &input.modules {
+        ensure!(
+            modules.insert(module.to_string()),
+            "duplicate module {module}"
         );
     }
     Ok(())
@@ -1565,21 +1658,7 @@ fn plan_module(
         harness: Some(&harness),
     };
     let module = parse_mapped(&wgsl, &mapping)?;
-    let info = validate_with_subgroups(&module, mode.enable_subgroups).map_err(|error| {
-        let span = error.spans().next().map(|(span, _)| *span);
-        let entry_point = match error.as_inner() {
-            naga::valid::ValidationError::EntryPoint { name, .. } => Some(name.as_str()),
-            _ => None,
-        };
-        mapping.error(
-            span,
-            entry_point,
-            format!(
-                "Naga validation failed: {}",
-                error.emit_to_string_with_path(&wgsl, GENERATED_WGSL)
-            ),
-        )
-    })?;
+    let info = validate_mapped(&module, &wgsl, mode.enable_subgroups, &mapping)?;
 
     let mut tests = Vec::new();
     for (takes_lane, config) in std::iter::once((false, &options.invocation))
@@ -1885,6 +1964,31 @@ fn parse_mapped(source: &str, mapping: &SourceMapping<'_>) -> Result<naga::Modul
             span,
             None,
             error.emit_to_string_with_path(source, GENERATED_WGSL),
+        )
+    })
+}
+
+// Validate parsed WGSL with the requested subgroup support. Include the WGSL
+// diagnostic and, where possible, the corresponding WESL declaration location.
+fn validate_mapped(
+    module: &naga::Module,
+    wgsl: &str,
+    subgroups: bool,
+    mapping: &SourceMapping<'_>,
+) -> Result<naga::valid::ModuleInfo> {
+    validate_with_subgroups(module, subgroups).map_err(|error| {
+        let span = error.spans().next().map(|(span, _)| *span);
+        let entry_point = match error.as_inner() {
+            naga::valid::ValidationError::EntryPoint { name, .. } => Some(name.as_str()),
+            _ => None,
+        };
+        mapping.error(
+            span,
+            entry_point,
+            format!(
+                "Naga validation failed: {}",
+                error.emit_to_string_with_path(wgsl, GENERATED_WGSL)
+            ),
         )
     })
 }

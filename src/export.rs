@@ -1,4 +1,4 @@
-use crate::{Mode, TestPlan};
+use crate::{CompiledModule, Mode, TestPlan};
 use std::{
     collections::BTreeSet,
     fs, io,
@@ -58,17 +58,62 @@ pub fn write_wgsl(dir: &Path, plans: &[(Mode, TestPlan)]) -> Result<usize, Expor
             if !written.insert(target.clone()) {
                 continue;
             }
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|source| ExportError {
-                    path: parent.to_owned(),
-                    source,
-                })?;
-            }
-            fs::write(&target, test.wgsl()).map_err(|source| ExportError {
-                path: target.clone(),
-                source,
-            })?;
+            write_file(&target, test.wgsl())?;
         }
     }
     Ok(written.len())
+}
+
+/// Subdirectory for shader exports within each mode's output directory.
+const MODULE_DIR: &str = "compile";
+
+/// Saves successful results from [`compile_modules`](crate::compile_modules)
+/// as WGSL files, returning the number of writes. Failed module results are
+/// skipped; inspect them before calling if the entire compilation must succeed.
+/// No GPU is needed.
+///
+/// Module `package::blur` in mode `default` is written to
+/// `dir/default/compile/package/blur.wgsl`. The `compile` subdirectory separates
+/// these shaders from the usual test exports produced by [`write_wgsl`]. Each
+/// file includes the module's imports and its shader entry points. When using
+/// it in a GPU pipeline, supply values for `override` constants without defaults.
+///
+/// Missing directories are created and matching files are overwritten. Other
+/// files remain in place; use a new or empty directory to avoid stale exports.
+/// Mode names become directory names and should not contain path separators.
+/// If entries produce the same path, later writes replace earlier ones.
+///
+/// # Errors
+///
+/// Returns an error if a directory cannot be created or a file cannot be written.
+/// Files written before an error remain on disk.
+pub fn write_module_wgsl(dir: &Path, modules: &[CompiledModule]) -> Result<usize, ExportError> {
+    let mut written = 0;
+    for compiled in modules {
+        let Ok(wgsl) = &compiled.result else {
+            continue;
+        };
+        let module = compiled.module.replace("::", "/");
+        let target = dir
+            .join(&compiled.mode)
+            .join(MODULE_DIR)
+            .join(format!("{module}.wgsl"));
+        write_file(&target, wgsl)?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+// Create parent directories as needed, then write or replace the target file.
+fn write_file(target: &Path, text: &str) -> Result<(), ExportError> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|source| ExportError {
+            path: parent.to_owned(),
+            source,
+        })?;
+    }
+    fs::write(target, text).map_err(|source| ExportError {
+        path: target.to_owned(),
+        source,
+    })
 }

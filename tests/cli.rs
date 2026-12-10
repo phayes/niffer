@@ -150,6 +150,110 @@ fn export_writes_one_file_per_mode_and_module() {
     assert_eq!(files.len(), 4);
 }
 
+// Copy the basic fixture and configure its `consumers` directory for `[compile]`.
+fn consumer_fixture() -> TempDir {
+    let project = fixture();
+    let config = project.path().join("niffer.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        config,
+        format!("{text}\n[compile]\ndirs = [\"consumers\"]\n"),
+    )
+    .unwrap();
+    project
+}
+
+#[test]
+fn check_compiles_consumer_shaders_in_every_mode() {
+    let project = consumer_fixture();
+    let output = niffer(project.path(), &["check"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    // The intentionally invalid `ignored.test.wesl` must be excluded by its suffix.
+    assert_eq!(
+        stdout(&output),
+        "Shaders from [compile] dirs:\n\
+         \x20 OK package::blur (plain, wide)\n\
+         \x20 OK package::common (plain, wide)\n\
+         Compiled 2 module(s) in 2 mode(s).\n\
+         Compiled 13 test/configuration(s) in 2 mode(s).\n"
+    );
+
+    // Selecting a mode limits shader compilation as well as test compilation.
+    let output = niffer(project.path(), &["check", "--mode", "wide"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("  OK package::blur (wide)\n"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn consumer_failures_are_mapped_to_source_and_stop_other_commands() {
+    let project = consumer_fixture();
+    // Add a type error that is included only when the `wide` feature is enabled.
+    edit(
+        project.path(),
+        "consumers/common.wesl",
+        "public fn scaled",
+        "@if(wide) fn broken() -> u32 { return 1.5; }\n\npublic fn scaled",
+    );
+    let output = niffer(project.path(), &["check"]);
+    assert!(!output.status.success());
+    let text = stdout(&output);
+    // `blur` uses `common::scaled`, so the unrelated `broken` function is not
+    // included in its compiled shader. Compiling `common` itself catches the error.
+    assert!(
+        text.contains("  OK package::blur (plain, wide)\n"),
+        "{text}"
+    );
+    // Report the failing function and its original WESL file, line, and column.
+    assert!(
+        text.contains("  FAIL package::common (wide): in `broken` of package::common ("),
+        "{text}"
+    );
+    assert!(text.contains("consumers/common.wesl:5:1)\n"), "{text}");
+    assert!(
+        text.ends_with(
+            "1 of 2 module(s) failed to compile.\n\
+             Compiled 13 test/configuration(s) in 2 mode(s).\n"
+        ),
+        "{text}"
+    );
+
+    // A shader failure must prevent GPU test execution and all WGSL exports.
+    let output = niffer(project.path(), &["test"]);
+    assert!(!output.status.success());
+    assert!(!stdout(&output).contains("GPU:"), "{}", stdout(&output));
+    let out = project.path().join("wgsl");
+    let output = niffer(project.path(), &["export-wgsl", out.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(!out.exists());
+}
+
+#[test]
+fn export_writes_consumer_shaders_beside_the_tests() {
+    let project = consumer_fixture();
+    let out = project.path().join("wgsl");
+    let output = niffer(project.path(), &["export-wgsl", out.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    // Expect four test exports in total, plus two shaders in each of two modes.
+    assert_eq!(
+        stdout(&output).lines().last().unwrap(),
+        format!("Wrote 8 WGSL file(s) to {}.", out.display())
+    );
+    let read = |path: &str| fs::read_to_string(out.join(path)).unwrap();
+    let blur = read("plain/compile/package/blur.wgsl");
+    // Preserve the shader's compute and fragment entry points and workgroup size.
+    assert!(blur.contains("fn main("), "{blur}");
+    assert!(blur.contains("fn shade("), "{blur}");
+    assert!(blur.contains("@workgroup_size("), "{blur}");
+    // The exported constant must reflect each mode's feature flags.
+    assert!(read("plain/compile/package/common.wgsl").contains("2u"));
+    assert!(read("wide/compile/package/common.wgsl").contains("4u"));
+    assert!(out.join("plain/package/lanes.wgsl").is_file());
+}
+
 // The tests below need a GPU adapter.
 
 #[test]

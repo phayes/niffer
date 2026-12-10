@@ -47,24 +47,27 @@
 //!
 //! ## Shader packages from Cargo dependencies
 //!
-//! A `[packages]` entry can name a Cargo package instead of a directory:
+//! Use a Cargo package's shaders without specifying where Cargo stores it:
 //!
 //! ```toml
 //! [packages]
 //! workgroup = { cargo = "workgroup" }
 //! ```
 //!
-//! niffer runs `cargo metadata` in the project directory and finds the package
-//! with that exact name in the project's dependency graph. Its shaders are
-//! read from the `root` in that package's `wesl.toml`, or from its `shaders`
-//! directory when it has no `wesl.toml`. This keeps `niffer.toml` free of
-//! machine-specific paths such as Cargo's download cache.
+//! The key (`workgroup`) is the name used in WESL imports. The `cargo` value
+//! must match the package's name in its `Cargo.toml`, including any hyphens.
+//! niffer runs `cargo metadata` in the project directory to find that package
+//! among the workspace packages and their dependencies, including indirect
+//! dependencies. It reads shaders from the package's `wesl.toml` root, or from
+//! its `shaders` directory if it has no `wesl.toml`.
 //!
-//! Loading fails if Cargo cannot be run, if the package is not in the
-//! dependency graph, if the graph contains more than one version of it, or if
-//! its shader directory does not exist. Cargo is only run when at least one
-//! entry names a Cargo package. Set the `CARGO` environment variable to choose
-//! which `cargo` program runs.
+//! Loading fails if Cargo fails, no package matches, more than one package
+//! matches, or the shader path is not a directory. For example, two versions
+//! of the same package are ambiguous. Use a directory path instead if niffer
+//! cannot select the package by name.
+//!
+//! Cargo runs only when a `[packages]` entry uses `cargo`. Set the `CARGO`
+//! environment variable to the executable path to use a particular Cargo.
 //!
 //! # Test discovery
 //!
@@ -82,6 +85,35 @@
 //! with no matching files are errors; see [`TestFiles::scan`] for details.
 //!
 //! Each discovered file must contain a test in at least one selected mode.
+//!
+//! # Shaders compiled without tests
+//!
+//! Use `[compile]` to check shaders that use your library, such as example
+//! programs, without writing tests for them or running them on a GPU:
+//!
+//! ```toml
+//! [compile]
+//! dirs = ["examples/shaders"]
+//! ```
+//!
+//! niffer searches these directories recursively for `.wesl` files, excluding
+//! files with the configured test suffix (by default, `.test.wesl`). Each file
+//! is compiled separately in every selected mode. For example, `blur.wesl`
+//! becomes `package::blur`. Within these shaders, `package::` imports refer to
+//! other files in the compile directories. Import the library and dependencies
+//! using their configured names.
+//!
+//! Compilation combines each shader with its imports and checks the resulting
+//! WGSL with Naga, the shader validator. A mode's feature flags control `@if`
+//! declarations; subgroup operations require `subgroups = true`. Shaders keep
+//! their entry points, the functions a GPU would call to run them. An `override`
+//! constant keeps its default, if any; niffer does not assign test override
+//! values or workgroup sizes to these shaders.
+//!
+//! `check`, `test`, and `export-wgsl` all compile these files. If any fails,
+//! `test` runs no tests and `export-wgsl` writes no shaders. Missing directories
+//! and a search with no matching shaders are errors. Omitting `[compile]` or
+//! setting `dirs = []` disables this check.
 //!
 //! # Workgroup sizes
 //!
@@ -231,67 +263,66 @@ pub enum ConfigError {
     /// name, as in `mylib::context::WORKGROUP_SIZE`.
     #[error(transparent)]
     SizeOverride(#[from] OverrideRefError),
-    /// `cargo metadata` could not be started, for example because Cargo is
-    /// not installed. Cargo is needed only for `{ cargo = "..." }` packages.
+    /// Cargo could not be started to locate a `{ cargo = "..." }` package.
+    /// Check that Cargo is installed and that `CARGO`, if set, names an executable.
     #[error("could not run `cargo metadata` in {}; is Cargo installed?", .dir.display())]
     CargoUnavailable {
-        /// Project directory where `cargo metadata` was run.
+        /// Working directory used for the Cargo command.
         dir: PathBuf,
-        /// Error from starting the `cargo` program.
+        /// Operating system error explaining why Cargo could not start.
         #[source]
         source: io::Error,
     },
-    /// `cargo metadata` failed or printed output niffer could not read. A
-    /// missing or invalid `Cargo.toml` in the project directory or its parents
-    /// is a common cause.
+    /// Cargo failed to list packages or returned invalid metadata.
+    /// Check the diagnostic for manifest or dependency resolution errors.
     #[error("`cargo metadata` failed in {}: {message}", .dir.display())]
     CargoFailed {
-        /// Project directory where `cargo metadata` was run.
+        /// Working directory used for the Cargo command.
         dir: PathBuf,
-        /// Cargo's error output, or why its output could not be read.
+        /// Cargo's diagnostic, or an explanation of invalid metadata output.
         message: String,
     },
-    /// A `[packages]` entry names a Cargo package that is not in the
-    /// project's dependency graph. Add it to the dependencies in `Cargo.toml`.
+    /// No package reported by Cargo matches a `[packages]` entry. Check the
+    /// package name and ensure it is a workspace member or dependency.
     #[error(
         "package `{name}`: Cargo package `{cargo}` is not a dependency of the project in {}",
         .dir.display()
     )]
     CargoPackageNotFound {
-        /// Import name of the `[packages]` entry.
+        /// WESL import name used as the key in `[packages]`.
         name: String,
-        /// Cargo package name the entry asked for.
+        /// Package name specified by the entry's `cargo` value.
         cargo: String,
-        /// Project directory where `cargo metadata` was run.
+        /// Working directory used for the Cargo command.
         dir: PathBuf,
     },
-    /// The dependency graph contains several versions of the named Cargo
-    /// package, so niffer cannot tell which one's shaders to use.
+    /// More than one package reported by Cargo has the requested name.
+    /// Use a single matching package or specify its shader directory directly.
     #[error(
         "package `{name}`: the dependency graph has several versions of Cargo package \
          `{cargo}` ({}); depend on a single version",
         .versions.join(", ")
     )]
     CargoPackageAmbiguous {
-        /// Import name of the `[packages]` entry.
+        /// WESL import name used as the key in `[packages]`.
         name: String,
-        /// Cargo package name the entry asked for.
+        /// Package name specified by the entry's `cargo` value.
         cargo: String,
-        /// Versions of the package found in the dependency graph.
+        /// Versions of all matching packages; values may repeat for different sources.
         versions: Vec<String>,
     },
-    /// A Cargo package named in `[packages]` has no shader directory: the
-    /// `root` from its `wesl.toml`, or `shaders` without one, does not exist.
+    /// A Cargo package's shader path is missing or is not a directory. Check
+    /// its `wesl.toml` root, or its `shaders` directory if it has no `wesl.toml`.
     #[error(
         "package `{name}`: Cargo package `{cargo}` has no shader directory at {}",
         .path.display()
     )]
     NoShaderRoot {
-        /// Import name of the `[packages]` entry.
+        /// WESL import name used as the key in `[packages]`.
         name: String,
-        /// Cargo package name the entry asked for.
+        /// Package name specified by the entry's `cargo` value.
         cargo: String,
-        /// Shader directory that was expected to exist.
+        /// Expected shader directory, resolved from the package location.
         path: PathBuf,
     },
 }
@@ -336,9 +367,12 @@ pub struct Project {
     pub test_dirs: Vec<PathBuf>,
     /// Suffix identifying test files, for example `.test.wesl`.
     pub suffix: String,
-    /// Library source directories keyed by their import names, including the
-    /// project's WESL root. Cargo packages appear as their shader directories.
-    /// Loading rejects the reserved name `package`, which refers to test modules.
+    /// Directories from `[compile] dirs`, searched recursively for `.wesl`
+    /// files to compile without running. An empty list disables this check.
+    pub compile_dirs: Vec<PathBuf>,
+    /// Shader directories for the project library and its dependencies, keyed
+    /// by WESL import name. Cargo entries are resolved to shader directories.
+    /// The name `package` is reserved for discovered test or compile files.
     pub packages: BTreeMap<String, PathBuf>,
 }
 
@@ -371,8 +405,8 @@ impl Project {
     /// - A settings file or manifest being read is unreadable or invalid.
     /// - `niffer.toml` contains unknown keys or invalid size override paths.
     /// - Import names are duplicated or use the reserved name `package`.
-    /// - A `{ cargo = "..." }` package cannot be found through `cargo metadata`,
-    ///   or has no shader directory. See
+    /// - Cargo fails to list packages, a `cargo` entry has no unique match, or
+    ///   the matched package has no shader directory. See
     ///   [Cargo dependencies](self#shader-packages-from-cargo-dependencies).
     ///
     /// Loading does not discover tests or validate the suite for compilation.
@@ -456,6 +490,12 @@ impl Project {
                 .tests
                 .suffix
                 .unwrap_or_else(|| DEFAULT_SUFFIX.to_owned()),
+            compile_dirs: config
+                .compile
+                .dirs
+                .into_iter()
+                .map(|d| dir.join(d))
+                .collect(),
             packages,
             suite,
             dir,
@@ -486,6 +526,21 @@ impl Project {
     pub fn test_files(&self) -> Result<TestFiles, ScanError> {
         TestFiles::scan(&self.test_dirs, &self.suffix)
     }
+
+    /// Finds `.wesl` files under [`Self::compile_dirs`], excluding files with
+    /// the test suffix in [`Self::suffix`]. Returns `None` if no directories
+    /// are configured. See [`TestFiles::scan_shaders`] for discovery errors.
+    ///
+    /// Create a router with [`Self::router`] and mount these files at
+    /// [`TestFiles::ROOT`]. Pass their [`TestFiles::modules`] to
+    /// [`compile_modules`](crate::compile_modules). Use a separate router for
+    /// tests, since test files and compile files both use `package::` imports.
+    pub fn compile_files(&self) -> Result<Option<TestFiles>, ScanError> {
+        if self.compile_dirs.is_empty() {
+            return Ok(None);
+        }
+        TestFiles::scan_shaders(&self.compile_dirs, &self.suffix).map(Some)
+    }
 }
 
 // Read and parse a configuration file, attaching its path to any read
@@ -504,9 +559,9 @@ fn parse_file<T>(
     })
 }
 
-// Return the absolute shader directory of the package in `dir`: the `root`
-// from its wesl.toml, or `shaders` when that file is absent. An unreadable or
-// invalid wesl.toml is an error. Does not check that the directory exists.
+// Resolve the shader root relative to `dir`, using `wesl.toml` when present
+// and `shaders` otherwise. Reading or parsing failures are errors; checking
+// whether the resulting directory exists is left to the caller.
 fn shader_root(dir: &Path) -> Result<PathBuf, ConfigError> {
     let wesl_file = dir.join(WESL_FILE);
     let root = if wesl_file.is_file() {
@@ -523,19 +578,18 @@ fn shader_root(dir: &Path) -> Result<PathBuf, ConfigError> {
     Ok(dir.join(root))
 }
 
-// The `cargo` program to run: the `CARGO` environment variable, which Cargo
-// sets for programs it runs, or `cargo` from the search path.
+// Use the executable in `CARGO` when set; otherwise find `cargo` on PATH.
 fn cargo_program() -> std::ffi::OsString {
     std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into())
 }
 
-// The parts of `cargo metadata` output niffer reads.
+// Package list read from Cargo metadata to locate shader dependencies.
 #[derive(Deserialize)]
 struct CargoMetadata {
     packages: Vec<CargoPackage>,
 }
 
-// One package in the resolved dependency graph.
+// A Cargo package's name, version, and manifest location.
 #[derive(Deserialize)]
 struct CargoPackage {
     name: String,
@@ -543,8 +597,8 @@ struct CargoPackage {
     manifest_path: PathBuf,
 }
 
-// Run `cargo metadata` with `program` in `dir` and parse the packages of the
-// resolved dependency graph, including dependencies of dependencies.
+// Ask Cargo for workspace packages and their dependencies, including indirect
+// dependencies. Preserve command and parsing errors for configuration diagnostics.
 fn cargo_metadata(dir: &Path, program: &std::ffi::OsStr) -> Result<CargoMetadata, ConfigError> {
     let output = std::process::Command::new(program)
         .args(["metadata", "--format-version", "1"])
@@ -567,10 +621,9 @@ fn cargo_metadata(dir: &Path, program: &std::ffi::OsStr) -> Result<CargoMetadata
     serde_json::from_slice(&output.stdout).map_err(|e| failed(format!("unreadable output: {e}")))
 }
 
-// Find Cargo package `krate` in `metadata` and return its shader directory.
-// `name` is the [packages] import name and `dir` the project directory, both
-// used only in errors. Fails if the package is missing or appears in several
-// versions, or if its shader directory does not exist.
+// Require exactly one Cargo package named `krate` and an existing shader
+// directory. Include the WESL import name (`name`) and project directory (`dir`)
+// in errors so the reader can identify the configuration entry to fix.
 fn cargo_shader_root(
     metadata: &CargoMetadata,
     dir: &Path,
@@ -672,12 +725,13 @@ fn cargo_package_name(dir: &Path) -> Result<Option<String>, ConfigError> {
 struct ConfigFile {
     library: LibrarySection,
     tests: TestsSection,
+    compile: CompileSection,
     packages: BTreeMap<String, PackageEntry>,
     workgroups: WorkgroupsSection,
     modes: Vec<ModeSection>,
 }
 
-// A [packages] value: a shader directory, or a Cargo package whose shaders to use.
+// A `[packages]` entry selects shaders by directory path or Cargo package name.
 #[derive(Deserialize)]
 #[serde(
     untagged,
@@ -688,7 +742,7 @@ enum PackageEntry {
     Cargo(CargoEntry),
 }
 
-// A [packages] table naming a Cargo package. Unknown keys fail.
+// The `{ cargo = "package-name" }` form of a dependency; extra keys are rejected.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CargoEntry {
@@ -708,6 +762,13 @@ struct LibrarySection {
 struct TestsSection {
     dirs: Option<Vec<PathBuf>>,
     suffix: Option<String>,
+}
+
+// Search directories from `[compile]`; an omitted section leaves the list empty.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CompileSection {
+    dirs: Vec<PathBuf>,
 }
 
 // The [workgroups] section overrides lane counts and size-dependent shader constants.
@@ -759,6 +820,8 @@ mod tests {
             BTreeMap::from([("my_lib".into(), root.join("wgsl"))])
         );
         assert_eq!(project.suffix, ".test.wesl");
+        assert!(project.compile_dirs.is_empty());
+        assert!(project.compile_files().unwrap().is_none());
         assert_eq!(project.suite.modes, [Mode::new("default")]);
         assert_eq!(project.suite.sizes, Suite::default().sizes);
     }
@@ -775,6 +838,8 @@ mod tests {
             [tests]
             dirs = ["a", "b"]
             suffix = ".spec.wesl"
+            [compile]
+            dirs = ["c"]
             [packages]
             lib = "vendor/lib"
             [workgroups]
@@ -792,6 +857,7 @@ mod tests {
         let root = std::path::absolute(dir.path()).unwrap();
         assert_eq!(project.test_dirs, [root.join("a"), root.join("b")]);
         assert_eq!(project.suffix, ".spec.wesl");
+        assert_eq!(project.compile_dirs, [root.join("c")]);
         assert_eq!(
             project.packages,
             BTreeMap::from([
@@ -852,7 +918,7 @@ mod tests {
         assert!(packages(&[(NPM_FILE, "{ not json")]).is_err());
     }
 
-    // Writes `files` under `root`, creating parent directories.
+    // Create fixture files below `root`, including any needed directories.
     fn write_all(root: &Path, files: &[(&str, &str)]) {
         for (name, text) in files {
             let path = root.join(name);
@@ -861,9 +927,8 @@ mod tests {
         }
     }
 
-    // A Cargo project depending on two tiny path crates: `shader-dep`, whose
-    // wesl.toml puts its shaders in `wgsl`, and `plain-dep`, which has no
-    // wesl.toml and so uses `shaders`. Returns the project directory.
+    // Create a temporary Cargo project with local dependencies covering both
+    // shader locations: a `wgsl` root in `wesl.toml` and the default `shaders`.
     fn cargo_project() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         write_all(
@@ -900,7 +965,7 @@ mod tests {
         dir
     }
 
-    // Loads the project in `dir` after writing `packages` as its [packages] section.
+    // Replace `niffer.toml` with the supplied `[packages]` entries, then load it.
     fn load_with_packages(dir: &Path, packages: &str) -> Result<Project, ConfigError> {
         fs::write(dir.join(CONFIG_FILE), format!("[packages]\n{packages}")).unwrap();
         Project::load(dir)
@@ -924,7 +989,7 @@ mod tests {
             canonical(&loaded.packages["plain"]),
             canonical(&root.join("plain-dep/shaders"))
         );
-        // Path entries are unchanged and need not exist when loading.
+        // Loading resolves a directory entry even when the directory does not exist.
         assert_eq!(loaded.packages["local"], root.join("vendor"));
     }
 
@@ -947,7 +1012,7 @@ mod tests {
         };
         assert!(path.ends_with("shader-dep/wgsl"), "{path:?}");
 
-        // Unknown keys and other value types are rejected while parsing.
+        // Reject unsupported package options and values before looking up shaders.
         assert!(matches!(
             error("dep = { cargo = \"shader-dep\", version = \"1\" }\n"),
             ConfigError::Parse { .. }
@@ -957,7 +1022,7 @@ mod tests {
 
     #[test]
     fn cargo_packages_need_cargo_and_a_manifest() {
-        // Without a Cargo.toml, cargo metadata fails and its message is kept.
+        // A missing Cargo manifest should produce Cargo's own diagnostic.
         let (_dir, loaded) = project(&[(
             CONFIG_FILE,
             "[library]\nname = \"x\"\n[packages]\ndep = { cargo = \"dep\" }\n",

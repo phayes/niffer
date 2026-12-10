@@ -123,7 +123,7 @@ directory below it. Use `--config PATH` to select a project directory or either
 settings file explicitly.
 
 ```sh
-niffer check                          # compile tests at every configured size
+niffer check                          # compile tests at every configured size, and [compile] shaders
 niffer test                           # run tests and report failures, errors and skips
 niffer test math::div                  # run names containing math::div
 niffer test rounds_up --verbose        # also print passing tests
@@ -168,6 +168,12 @@ Failures, errors, and compilation errors produce a nonzero exit status. Skipped
 tests and an empty filter selection do not. Review the skips and counts to
 confirm which tests actually ran.
 
+If the project lists [shaders to compile](#compile-shaders-that-use-your-library),
+`check` and `test` first print one line per shader: `OK` with the modes it
+compiled in, or `FAIL` with the failing modes and the error, pointing to the
+declaration in the original file. A failing shader gives a nonzero exit status,
+and `test` then runs no tests.
+
 ### Export WGSL
 
 Use `niffer export-wgsl out/` to inspect shaders or check them with another
@@ -182,6 +188,12 @@ through the generated `override`, which has no default value. The export does
 not include configured override values, workgroup sizes, buffer allocation
 settings, or setup execution order; supply these separately when running the
 shader outside niffer.
+
+Shaders from `[compile] dirs` are written under a `compile` directory in each
+mode, so `package::blur` in mode `default` is saved as
+`default/compile/package/blur.wgsl`. Each holds the shader linked with its
+imports, including its own entry points. Nothing is exported if a test or
+shader fails to compile.
 
 ### Select a GPU
 
@@ -231,6 +243,25 @@ project's dependencies, and uses the `root` from its `wesl.toml`, or its
 `shaders` directory when it has no `wesl.toml`. Add the crate to your
 `Cargo.toml` dependencies first. This keeps `niffer.toml` free of paths into
 Cargo's download cache, so it can be committed.
+
+### Compile shaders that use your library
+
+```toml
+[compile]
+dirs = ["tests/shaders"]
+```
+
+Shaders in these directories are compiled and validated, but never run. Use
+them for example programs or downstream fixtures that import your library and
+declare their own entry points. Every `*.wesl` file that does not end in the
+test suffix is included, named like a test file: `tests/shaders/blur.wesl`
+becomes `package::blur`. In these files, `package::` refers to other files in
+the compile directories.
+
+In each mode, every shader is linked with the library and `[packages]` using
+that mode's feature flags, keeps its entry points, and must pass Naga
+validation. Subgroup operations are allowed only in modes with
+`subgroups = true`. Pipeline overrides without a default are left unset.
 
 ### Choose workgroup sizes and modes
 
