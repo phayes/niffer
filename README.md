@@ -8,8 +8,9 @@ different workgroup sizes and feature combinations.
 
 ### Comparison with `wgsl-test`:
 
- - niffer can expect values for i32, bool, matrices and arrays
- - Expected values as constant expressions, computed on the CPU
+Choose `niffer` when you need these features. This also doubles as a list for when `niffer` will be retired and replaced with `wgsl-test`.
+
+ - Expect values for i32, bool, matrices and arrays
  - Lane tests across workgroup sizes and modes
  - Setup dispatches and shared buffers
 
