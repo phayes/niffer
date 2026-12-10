@@ -6,6 +6,13 @@ different workgroup sizes and feature combinations.
 
 **Stability:** `niffer` is a custom development tool and will never get a 1.0 stable release. It will eventaully be retired and replaced with [wgsl-test](https://wesl-lang.dev/docs/wgsl-test). 
 
+### Comparison with `wgsl-test`:
+
+ - niffer can expect specific values for i32, bool, matrices and arrays
+ - Expected values as constant expressions, computed on the CPU
+ - Lane tests across workgroup sizes and modes
+ - Setup dispatches and shared buffers
+
 ## Get started
 
 ### Install
