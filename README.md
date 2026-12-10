@@ -4,6 +4,18 @@ niffer is an experimental testing framework for WESL shaders. Write tests
 alongside your shader code and run them on a GPU, with support for testing
 different workgroup sizes and feature combinations.
 
+**Stability:** `niffer` is a custom development tool and will never get a 1.0 stable release. It will eventaully be retired and replaced with [wgsl-test](https://wesl-lang.dev/docs/wgsl-test). 
+
+### Comparison with `wgsl-test`:
+
+Choose `niffer` when you need these features. This also doubles as a list for when `niffer` will be retired and replaced with `wgsl-test`.
+
+ - Expect values for i32, bool, matrices and arrays
+ - Lane tests across workgroup sizes and modes
+ - Setup dispatches and shared buffers
+ - Buffers sized and filled from literals
+ - Failure output shows the actual value and expected value
+
 ## Get started
 
 ### Install
@@ -310,3 +322,10 @@ Until niffer is released to crates.io, you can access these docs with:
 ```bash
 cargo doc --open
 ```
+
+## AI Usage Policy
+AI use is allowed for the following:
+
+ - Code exploration and understanding
+ - Generating tests
+ - Creating normal code / function blocks as long as the code is then reviewed by a human. 
