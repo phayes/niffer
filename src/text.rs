@@ -1,5 +1,71 @@
-use crate::{SkipReason, Status, SuiteReport, TestReport};
+use crate::{CompiledModule, SkipReason, Status, SuiteReport, TestReport};
 use std::{collections::BTreeSet, io};
+
+/// Writes a text report for results from [`compile_modules`](crate::compile_modules).
+/// The CLI uses this format for shaders listed in `[compile] dirs`.
+///
+/// A module with only successful results gets one line, such as
+/// `  OK package::blur (plain, wide)`. A module with failures gets a `FAIL`
+/// line for each distinct diagnostic, listing the modes that reported it.
+/// Successful modes for that module are omitted. The final line gives the
+/// number of modules compiled, or the number that failed.
+///
+/// Returns any error encountered while writing to `out`.
+pub fn write_module_report(out: &mut impl io::Write, modules: &[CompiledModule]) -> io::Result<()> {
+    // Preserve the input order when listing unique modules and modes.
+    let mut names: Vec<&str> = Vec::new();
+    let mut modes: Vec<&str> = Vec::new();
+    for compiled in modules {
+        if !names.contains(&compiled.module.as_str()) {
+            names.push(&compiled.module);
+        }
+        if !modes.contains(&compiled.mode.as_str()) {
+            modes.push(&compiled.mode);
+        }
+    }
+
+    // Show a shared diagnostic once, with all the modes that reported it.
+    let mut failed = 0;
+    for name in &names {
+        let results = modules.iter().filter(|m| m.module == *name);
+        let mut failures: Vec<(&str, Vec<&str>)> = Vec::new();
+        let mut passed = Vec::new();
+        for compiled in results {
+            match &compiled.result {
+                Ok(_) => passed.push(compiled.mode.as_str()),
+                Err(error) => match failures
+                    .iter_mut()
+                    .find(|(diagnostic, _)| *diagnostic == error.diagnostic)
+                {
+                    Some((_, modes)) => modes.push(&compiled.mode),
+                    None => failures.push((&error.diagnostic, vec![&compiled.mode])),
+                },
+            }
+        }
+        if failures.is_empty() {
+            writeln!(out, "  OK {name} ({})", passed.join(", "))?;
+            continue;
+        }
+        failed += 1;
+        for (diagnostic, modes) in failures {
+            writeln!(out, "  FAIL {name} ({}): {diagnostic}", modes.join(", "))?;
+        }
+    }
+    if failed == 0 {
+        writeln!(
+            out,
+            "Compiled {} module(s) in {} mode(s).",
+            names.len(),
+            modes.len()
+        )
+    } else {
+        writeln!(
+            out,
+            "{failed} of {} module(s) failed to compile.",
+            names.len()
+        )
+    }
+}
 
 /// Maximum lane indices and mismatch details shown per failing test.
 const SHOWN: usize = 8;

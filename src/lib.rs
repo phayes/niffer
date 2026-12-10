@@ -20,6 +20,10 @@
 //!   `wesl.toml` and `niffer.toml`.
 //! - Use [`write_report`] to display results for a suite, or [`write_test_report`]
 //!   for a single compiled test plan.
+//! - Use [`compile_modules`] to check shaders without running tests or using a
+//!   GPU. For example, check that programs importing your library compile in
+//!   each feature mode. Display results with [`write_module_report`] and save
+//!   successful shaders as WGSL with [`write_module_wgsl`].
 //!
 //! # Writing shader tests
 //!
@@ -362,10 +366,11 @@ mod suite;
 mod text;
 
 pub use compile::{
-    CompileError, ModuleError, SourceLocation, UnresolvedOverride, UnresolvedReason, compile,
+    CompileError, CompiledModule, ModuleError, SourceLocation, UnresolvedOverride,
+    UnresolvedReason, compile, compile_modules,
 };
 pub use discover::{ScanError, TestFiles};
-pub use export::{ExportError, write_wgsl};
+pub use export::{ExportError, write_module_wgsl, write_wgsl};
 pub use filter::Filter;
 pub use gpu::{DeviceError, LimitError, Runner};
 pub use input::{CompileOptions, Configuration, Mode, OverrideRef, OverrideRefError, TestInput};
@@ -375,6 +380,7 @@ pub use report::{
 };
 pub use suite::{CompiledSuite, Suite};
 pub use suite::{ModeReport, SuiteReport};
+pub use text::write_module_report;
 pub use text::write_report;
 pub use text::write_test_report;
 /// The WESL compiler used by niffer. Use this re-export for resolver and module

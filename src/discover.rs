@@ -7,14 +7,18 @@ use std::{
 use walkdir::WalkDir;
 use wesl::{error::ResolveError, resolver::Resolver, syntax::ModulePath};
 
-/// A problem encountered while finding test files with [`TestFiles::scan`].
+/// File ending used to discover WESL shaders for compilation.
+const SHADER_SUFFIX: &str = ".wesl";
+
+/// A failure to discover test files with [`TestFiles::scan`] or other shader
+/// files with [`TestFiles::scan_shaders`].
 #[derive(Debug, thiserror::Error)]
 pub enum ScanError {
     /// No file suffix was supplied. Use a nonempty suffix such as `.test.wesl`.
     #[error("the test file suffix cannot be empty")]
     EmptySuffix,
     /// The supplied path does not identify an existing search directory.
-    #[error("test directory {} not found", .0.display())]
+    #[error("search directory {} not found", .0.display())]
     MissingDirectory(PathBuf),
     /// Scanning failed because a directory entry could not be read.
     #[error("could not read {}", .path.display())]
@@ -28,29 +32,30 @@ pub enum ScanError {
     /// Scanning rejected a symbolic link at the supplied path.
     #[error("symlinks are not supported: {}", .0.display())]
     Symlink(PathBuf),
-    /// A test file cannot be given a valid WESL module name from its relative path.
+    /// A file's path relative to its search directory is not a valid WESL
+    /// module name. Check directory names and the filename without its suffix.
     #[error("{} cannot be a WESL module: {reason}", .path.display())]
     InvalidModuleName {
-        /// Path of the test file whose name could not be converted.
+        /// File whose relative path contains an invalid module name.
         path: PathBuf,
         /// Explanation of the invalid path component or module name.
         reason: String,
     },
-    /// Two test files would have the same import path. Names must be unique
-    /// across all search directories.
-    #[error("{} and {} give the same test module", .first.display(), .second.display())]
+    /// Two files produce the same module path. Rename one or adjust the search
+    /// directories so every discovered module has a unique import path.
+    #[error("{} and {} give the same module", .first.display(), .second.display())]
     DuplicateModule {
         /// Path of the first file found with this module name.
         first: PathBuf,
         /// Path of the other file with the same module name.
         second: PathBuf,
     },
-    /// The search completed without finding a file with the requested suffix.
-    #[error("no test files ending in {suffix:?} found under {dirs:?}")]
+    /// No matching files remained after applying the suffix and exclusion rules.
+    #[error("no files ending in {suffix:?} found under {dirs:?}")]
     NoFiles {
-        /// Required file-name ending, such as `.test.wesl`.
+        /// Suffix searched for, such as `.test.wesl` or `.wesl`.
         suffix: String,
-        /// Search roots that contained no matching test files.
+        /// Directories searched without finding any matching files.
         dirs: Vec<PathBuf>,
     },
 }
@@ -107,6 +112,38 @@ impl TestFiles {
     /// - A path is not a valid WESL module name.
     /// - Two files produce the same module name, including across search directories.
     pub fn scan(dirs: &[impl AsRef<Path>], suffix: &str) -> Result<Self, ScanError> {
+        Self::scan_files(dirs, suffix, None)
+    }
+
+    /// Finds `.wesl` files recursively, excluding filenames ending in
+    /// `test_suffix` (for example, `.test.wesl`). Use this to discover shaders
+    /// for [`compile_modules`](crate::compile_modules).
+    ///
+    /// Paths are relative to each search directory: `a/b/foo.wesl` becomes
+    /// `package::a::b::foo`. Mount the returned files at [`Self::ROOT`] in a
+    /// [`wesl::resolver::Router`] with the imported libraries. Use a separate
+    /// router for test files, which also use `package::` module paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `test_suffix` is empty or no shaders remain after
+    /// excluding test files. Missing directories, read failures, symbolic links,
+    /// invalid module names, and duplicate module paths also fail, as in
+    /// [`Self::scan`].
+    pub fn scan_shaders(dirs: &[impl AsRef<Path>], test_suffix: &str) -> Result<Self, ScanError> {
+        if test_suffix.is_empty() {
+            return Err(ScanError::EmptySuffix);
+        }
+        Self::scan_files(dirs, SHADER_SUFFIX, Some(test_suffix))
+    }
+
+    // Search recursively for `suffix`, omitting files with the optional excluded
+    // suffix. Build unique module paths relative to each search directory.
+    fn scan_files(
+        dirs: &[impl AsRef<Path>],
+        suffix: &str,
+        excluded: Option<&str>,
+    ) -> Result<Self, ScanError> {
         if suffix.is_empty() {
             return Err(ScanError::EmptySuffix);
         }
@@ -129,6 +166,7 @@ impl TestFiles {
                 let Some(stem) = entry
                     .file_name()
                     .to_str()
+                    .filter(|name| excluded.is_none_or(|excluded| !name.ends_with(excluded)))
                     .and_then(|name| name.strip_suffix(suffix))
                 else {
                     continue;
@@ -311,11 +349,33 @@ mod tests {
         write(one.path(), "x/y.test.wesl", "");
         write(two.path(), "x/y.test.wesl", "");
         let error = TestFiles::scan(&[one.path(), two.path()], ".test.wesl").unwrap_err();
-        assert!(error.to_string().contains("same test module"), "{error:#}");
+        assert!(error.to_string().contains("same module"), "{error:#}");
 
         let missing = one.path().join("missing");
         assert!(TestFiles::scan(&[&missing], ".test.wesl").is_err());
         assert!(TestFiles::scan(&[one.path()], ".spec.wesl").is_err());
+    }
+
+    #[test]
+    fn shader_scans_skip_test_files() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.wesl", "");
+        write(dir.path(), "a.test.wesl", "");
+        write(dir.path(), "nested/b.wesl", "");
+        write(dir.path(), "nested/b.test.wesl", "");
+        write(dir.path(), "notes.txt", "");
+        let files = TestFiles::scan_shaders(&[dir.path()], ".test.wesl").unwrap();
+        let names: Vec<_> = files.modules().iter().map(ToString::to_string).collect();
+        assert_eq!(names, ["package::a", "package::nested::b"]);
+
+        // With another test suffix, `a.test.wesl` is a shader whose stem
+        // `a.test` is not a WESL identifier.
+        let error = TestFiles::scan_shaders(&[dir.path()], ".spec.wesl").unwrap_err();
+        assert!(
+            matches!(error, ScanError::InvalidModuleName { .. }),
+            "{error}"
+        );
+        assert!(TestFiles::scan_shaders(&[dir.path()], "").is_err());
     }
 
     #[test]

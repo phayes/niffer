@@ -7,9 +7,9 @@
 use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 use niffer::{
-    Filter, Runner, TestFiles, TestInput,
+    CompiledModule, Filter, Runner, TestFiles, TestInput,
     config::{CONFIG_FILE, Project, WESL_FILE},
-    write_report,
+    write_module_report, write_report,
 };
 use std::{
     io::{self, Write},
@@ -34,8 +34,12 @@ struct Cli {
 enum Command {
     /// Compile tests at required and optional sizes without a GPU.
     /// Each test file must have tests in at least one selected mode.
+    /// Also checks shaders listed in `[compile] dirs`. Exits nonzero if any
+    /// test or shader fails to compile.
     Check(Selection),
     /// Run tests on a GPU and report failures, errors, skipped counts, and totals.
+    /// Checks shaders listed in `[compile] dirs` before running tests. These
+    /// shaders are never run; a compilation failure prevents all test execution.
     /// Exits nonzero on test failures, compilation errors, or GPU errors.
     Test {
         /// Run tests whose full names contain any of these case-sensitive strings.
@@ -51,7 +55,9 @@ enum Command {
         selection: Selection,
     },
     /// Compile all required and optional sizes, then export WGSL without a GPU.
-    /// Writes one file per mode and test module.
+    /// Writes one file per mode and test module. Shaders from `[compile] dirs`
+    /// are exported separately under MODE/compile/. No files are written if
+    /// any test or shader fails to compile.
     ExportWgsl {
         /// Output directory (created if needed). Matching files are overwritten;
         /// use a new or empty directory to avoid stale exports.
@@ -109,6 +115,7 @@ fn run(cli: Cli) -> Result<bool> {
 
     // Make both test modules and library imports available to the compiler.
     let files = project.test_files()?;
+    let compile_files = project.compile_files()?;
     let modules = files.modules();
     let filter = Filter::new(filters);
     let mut router = project.router()?;
@@ -120,8 +127,19 @@ fn run(cli: Cli) -> Result<bool> {
 
     // Report compilation failures from all selected modes before opening a GPU.
     // Name filters limit execution, so excluded tests must still compile.
-    let compiled = project.suite.compile(&input)?;
+    // Check `[compile]` shaders before returning any test compilation error.
+    let compiled = project.suite.compile(&input);
+    let shaders = match compile_files {
+        Some(files) => compile_shaders(&project, files)?,
+        None => Vec::new(),
+    };
     let mut out = io::stdout().lock();
+    if !shaders.is_empty() {
+        writeln!(out, "Shaders from [compile] dirs:")?;
+        write_module_report(&mut out, &shaders)?;
+    }
+    let compiled = compiled?;
+    let shaders_compiled = shaders.iter().all(|shader| shader.result.is_ok());
     let verbose = match action {
         Action::Check => {
             writeln!(
@@ -130,10 +148,12 @@ fn run(cli: Cli) -> Result<bool> {
                 compiled.tests(),
                 compiled.plans.len()
             )?;
-            return Ok(true);
+            return Ok(shaders_compiled);
         }
+        _ if !shaders_compiled => return Ok(false),
         Action::Export(dir) => {
-            let written = niffer::write_wgsl(&dir, &compiled.plans)?;
+            let written = niffer::write_wgsl(&dir, &compiled.plans)?
+                + niffer::write_module_wgsl(&dir, &shaders)?;
             writeln!(out, "Wrote {written} WGSL file(s) to {}.", dir.display())?;
             return Ok(true);
         }
@@ -153,6 +173,20 @@ fn run(cli: Cli) -> Result<bool> {
         )?;
     }
     Ok(report.is_success())
+}
+
+// Compile discovered shaders in every selected mode. A separate router lets
+// their `package::` imports refer to other compile files while retaining the
+// project's library and dependency imports.
+fn compile_shaders(project: &Project, files: TestFiles) -> Result<Vec<CompiledModule>> {
+    let modules = files.modules();
+    let mut router = project.router()?;
+    router.mount_resolver(TestFiles::ROOT.parse()?, files);
+    let input = TestInput {
+        resolver: &router,
+        modules,
+    };
+    Ok(niffer::compile_modules(&input, &project.suite.modes)?)
 }
 
 // Load an explicit project path, or search from the current directory
