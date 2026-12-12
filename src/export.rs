@@ -1,6 +1,7 @@
-use crate::{CompiledModule, Mode, TestPlan};
+use crate::{CompiledModule, Mode, PlannedTest, ScalarValue, TestPlan};
+use serde::Serialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -32,9 +33,35 @@ pub struct ExportError {
 /// steps. To run an exported workgroup test, supply its size through the
 /// generated `override`, which has no default value.
 ///
-/// Supply configured override values, workgroup sizes, buffer allocation
-/// settings, and setup execution order separately when running the shader
-/// outside niffer.
+/// # Test manifests
+///
+/// Beside each shader, `<module>.tests.json` lists everything else needed to
+/// run its tests outside niffer, with one entry per test and configuration:
+///
+/// - `function`, `configuration`, `workgroup_size` and `required`: which test
+///   runs at which size, and whether a size the GPU can't run is an error
+///   (`true`) or a skip (`false`).
+/// - `entry_point`: the compute entry point that runs the test.
+/// - `lanes_override`: the `override` to set to `workgroup_size`, or `null` for
+///   a test that runs on one invocation.
+/// - `constants`: other override values, by name or numeric `@id`.
+/// - `results`: the `@group(0) @binding(0)` buffer the test writes, with
+///   `words_per_lane` 32-bit words per invocation, lane after lane.
+/// - `expected`: what each lane must write, one `{ "type", "value" }` per word.
+///   A `bool` is written as `1` or `0`, an `i32` or `f32` as its bits. Compare
+///   `f32` values numerically: positive and negative zero are equal, and NaN
+///   never matches.
+/// - `buffers`: each `@buffer` allocation, with its size in `words` and the
+///   `fill` value of every word, in declaration order.
+/// - `bindings`: the `@group(1)` bindings the test entry point uses, each with
+///   the index in `buffers` of the allocation bound there. Views of one
+///   allocation share its index.
+/// - `setup`: the setup entry points, in the order to dispatch them before the
+///   test, each with its own `bindings`. Every dispatch uses the test's
+///   workgroup size and the same allocations, so a later step sees what an
+///   earlier one wrote.
+///
+/// The manifest is not counted in the returned number of files.
 ///
 /// # Destination
 ///
@@ -51,17 +78,151 @@ pub struct ExportError {
 pub fn write_wgsl(dir: &Path, plans: &[(Mode, TestPlan)]) -> Result<usize, ExportError> {
     let mut written = BTreeSet::new();
     for (mode, plan) in plans {
+        // Write each module's shader once, and collect its tests' manifest
+        // entries, keyed by the manifest's path.
+        let mut manifests: BTreeMap<PathBuf, Vec<TestManifest<'_>>> = BTreeMap::new();
         for test in plan.tests() {
             let id = test.id();
             let module = id.module.replace("::", "/");
-            let target = dir.join(&mode.name).join(format!("{module}.wgsl"));
-            if !written.insert(target.clone()) {
-                continue;
+            let base = dir.join(&mode.name).join(&module);
+            let target = base.with_extension("wgsl");
+            let manifest = base.with_extension("tests.json");
+            if written.insert(target.clone()) {
+                write_file(&target, test.wgsl())?;
+                manifests.insert(manifest.clone(), Vec::new());
             }
-            write_file(&target, test.wgsl())?;
+            // A module whose shader an earlier plan wrote keeps that plan's manifest.
+            if let Some(entries) = manifests.get_mut(&manifest) {
+                entries.push(TestManifest::new(test));
+            }
+        }
+
+        // Write the manifests.
+        for (path, tests) in manifests {
+            let text = serde_json::to_string_pretty(&ModuleManifest { tests })
+                .expect("a test manifest serializes to JSON");
+            write_file(&path, &text)?;
         }
     }
     Ok(written.len())
+}
+
+// The tests of one exported module, as written to its `.tests.json` file.
+#[derive(Serialize)]
+struct ModuleManifest<'a> {
+    tests: Vec<TestManifest<'a>>,
+}
+
+// One test at one configuration. See `write_wgsl` for the meaning of each field.
+#[derive(Serialize)]
+struct TestManifest<'a> {
+    function: &'a str,
+    configuration: &'a str,
+    workgroup_size: u32,
+    required: bool,
+    entry_point: &'a str,
+    lanes_override: Option<&'a str>,
+    constants: BTreeMap<&'a str, f64>,
+    results: ResultsManifest,
+    expected: Vec<ExpectedWord>,
+    buffers: Vec<BufferManifest>,
+    bindings: Vec<BindingManifest>,
+    setup: Vec<StepManifest<'a>>,
+}
+
+#[derive(Serialize)]
+struct ResultsManifest {
+    group: u32,
+    binding: u32,
+    words_per_lane: usize,
+}
+
+#[derive(Serialize)]
+struct ExpectedWord {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    value: u32,
+}
+
+#[derive(Serialize)]
+struct BufferManifest {
+    words: u32,
+    fill: u32,
+}
+
+#[derive(Serialize)]
+struct BindingManifest {
+    group: u32,
+    binding: u32,
+    buffer: usize,
+}
+
+#[derive(Serialize)]
+struct StepManifest<'a> {
+    entry_point: &'a str,
+    bindings: Vec<BindingManifest>,
+}
+
+impl<'a> TestManifest<'a> {
+    fn new(test: &'a PlannedTest) -> Self {
+        let bindings = |pairs: &[(u32, usize)]| {
+            pairs
+                .iter()
+                .map(|&(binding, buffer)| BindingManifest {
+                    group: 1,
+                    binding,
+                    buffer,
+                })
+                .collect()
+        };
+        Self {
+            function: &test.id.function,
+            configuration: &test.id.configuration,
+            workgroup_size: test.workgroup_size,
+            required: test.required,
+            entry_point: &test.entry_point,
+            lanes_override: test.lanes_key.as_deref(),
+            constants: test
+                .constants
+                .iter()
+                .map(|(key, value)| (key.as_str(), *value))
+                .collect(),
+            results: ResultsManifest {
+                group: 0,
+                binding: 0,
+                words_per_lane: test.expected.components.len(),
+            },
+            expected: test.expected.components.iter().map(expected_word).collect(),
+            buffers: test
+                .buffers
+                .iter()
+                .map(|buffer| BufferManifest {
+                    words: buffer.words,
+                    fill: buffer.fill,
+                })
+                .collect(),
+            bindings: bindings(&test.bindings),
+            setup: test
+                .setup
+                .iter()
+                .map(|step| StepManifest {
+                    entry_point: &step.entry_point,
+                    bindings: bindings(&step.bindings),
+                })
+                .collect(),
+        }
+    }
+}
+
+// The type of an expected scalar and the 32-bit word a passing lane writes for it.
+fn expected_word(scalar: &ScalarValue) -> ExpectedWord {
+    let (kind, value) = match *scalar {
+        ScalarValue::Bool(v) => ("bool", u32::from(v)),
+        ScalarValue::I32(v) => ("i32", v as u32),
+        ScalarValue::U32(v) => ("u32", v),
+        ScalarValue::F32(v) => ("f32", v.to_bits()),
+    };
+    ExpectedWord { kind, value }
 }
 
 /// Subdirectory for shader exports within each mode's output directory.
@@ -116,4 +277,38 @@ fn write_file(target: &Path, text: &str) -> Result<(), ExportError> {
         path: target.to_owned(),
         source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expected_words_are_the_bits_a_passing_lane_writes() {
+        let words: Vec<_> = [
+            ScalarValue::Bool(false),
+            ScalarValue::Bool(true),
+            ScalarValue::I32(-1),
+            ScalarValue::U32(7),
+            ScalarValue::F32(-0.0),
+            ScalarValue::F32(1.5),
+        ]
+        .iter()
+        .map(|s| {
+            let w = expected_word(s);
+            (w.kind, w.value)
+        })
+        .collect();
+        assert_eq!(
+            words,
+            [
+                ("bool", 0),
+                ("bool", 1),
+                ("i32", 0xffff_ffff),
+                ("u32", 7),
+                ("f32", 0x8000_0000),
+                ("f32", 0x3fc0_0000),
+            ]
+        );
+    }
 }

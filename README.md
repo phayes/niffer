@@ -196,9 +196,16 @@ Each mode and test module gets one file, shared by all workgroup sizes. For
 example, module `package::math::div` in mode `default` is saved as
 `default/package/math/div.wgsl`. Files include the shader code and entry points
 for tests and setup steps. To run an exported workgroup test, supply its size
-through the generated `override`, which has no default value. Supply configured
-override values, workgroup sizes, buffer allocation settings, and setup execution
-order separately when running the shader outside niffer.
+through the generated `override`, which has no default value.
+
+Beside each shader, `<module>.tests.json` lists what running its tests outside
+niffer needs, with one entry per test and configuration: the entry point and
+workgroup size, the size `override` and other override values, the expected
+words each lane writes to the results buffer at `@group(0) @binding(0)`, each
+`@buffer` allocation's size and fill value, which `@group(1)` bindings use which
+allocation, and the setup entry points in the order to dispatch them. Compare
+`f32` results numerically, so that positive and negative zero are equal and NaN
+never matches. The API documentation of `write_wgsl` describes every field.
 
 Shaders from `[compile] dirs` are written under a `compile` directory in each
 mode, so `package::blur` in mode `default` is saved as

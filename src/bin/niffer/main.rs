@@ -55,7 +55,9 @@ enum Command {
         selection: Selection,
     },
     /// Compile all required and optional sizes, then export WGSL without a GPU.
-    /// Writes one file per mode and test module. Shaders from `[compile] dirs`
+    /// Writes one file per mode and test module, with a MODULE.tests.json
+    /// manifest beside it that describes how to run each test outside niffer:
+    /// its size, overrides, buffers, setup steps and expected result. Shaders from `[compile] dirs`
     /// are exported separately under MODE/compile/. No files are written if
     /// any test or shader fails to compile.
     ExportWgsl {

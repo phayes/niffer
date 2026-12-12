@@ -147,7 +147,30 @@ fn export_writes_one_file_per_mode_and_module() {
         .filter(|e| e.file_type().is_file())
         .map(|e| e.into_path())
         .collect();
-    assert_eq!(files.len(), 4);
+    // One shader per mode and module, each with its test manifest beside it.
+    let mut names: Vec<String> = files
+        .iter()
+        .map(|f| {
+            f.strip_prefix(&out)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "plain/package/lanes.tests.json",
+            "plain/package/lanes.wgsl",
+            "plain/package/math/div.tests.json",
+            "plain/package/math/div.wgsl",
+            "wide/package/lanes.tests.json",
+            "wide/package/lanes.wgsl",
+            "wide/package/math/div.tests.json",
+            "wide/package/math/div.wgsl",
+        ]
+    );
 }
 
 // Copy the basic fixture and configure its `consumers` directory for `[compile]`.
@@ -351,6 +374,72 @@ fn check_and_export_include_array_tests_and_setup_entry_points() {
     assert_eq!(shader.matches("@compute").count(), 3);
     assert!(shader.contains("@group(1)"), "{shader}");
     assert!(!shader.contains("@buffer") && !shader.contains("@setup"));
+
+    // The manifest beside the shader says how to run the test at each size:
+    // the 5-word allocation filled with 99 is bound at the view's binding for
+    // the test, and at the atomic binding for each setup step, seed first.
+    let manifest: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(out.join("plain/package/storage.tests.json")).unwrap(),
+    )
+    .unwrap();
+    let tests = manifest["tests"].as_array().unwrap();
+    let sizes: Vec<_> = tests.iter().map(|t| t["workgroup_size"].clone()).collect();
+    assert_eq!(sizes, [1, 3, 8, 64]);
+    let binding = |b: u32| serde_json::json!({ "group": 1, "binding": b, "buffer": 0 });
+    let expected: Vec<_> = [2u32, 4, 6, 8, 10]
+        .iter()
+        .map(|v| serde_json::json!({ "type": "u32", "value": v }))
+        .collect();
+    assert_eq!(
+        tests[1],
+        serde_json::json!({
+            "function": "test_storage",
+            "configuration": "workgroup_size=3",
+            "workgroup_size": 3,
+            "required": true,
+            "entry_point": "niffer_test_harness_main_0",
+            "lanes_override": "niffer_test_harness_lanes",
+            "constants": {},
+            "results": { "group": 0, "binding": 0, "words_per_lane": 5 },
+            "expected": expected,
+            "buffers": [{ "words": 5, "fill": 99 }],
+            "bindings": [binding(1)],
+            "setup": [
+                { "entry_point": "niffer_test_harness_setup_0_0", "bindings": [binding(0)] },
+                { "entry_point": "niffer_test_harness_setup_0_1", "bindings": [binding(0)] },
+            ],
+        })
+    );
+    // The setup entry points named in the manifest are the ones that call
+    // seed and then double.
+    for (step, function) in [(0, "seed"), (1, "double")] {
+        let entry = format!("fn niffer_test_harness_setup_0_{step}(");
+        let at = shader.find(&entry).unwrap();
+        assert!(
+            shader[at..]
+                .lines()
+                .nth(1)
+                .unwrap()
+                .starts_with(&format!("{function}("))
+        );
+    }
+    assert_eq!(tests[3]["required"], false);
+
+    // A workgroup test gets the configured size overrides; a single-invocation
+    // test has no lanes override.
+    let lanes: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(out.join("plain/package/lanes.tests.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        lanes["tests"][2]["constants"],
+        serde_json::json!({ "basic_context__1GROUP_SIZE": 8.0 })
+    );
+    let div: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(out.join("plain/package/math/div.tests.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(div["tests"][0]["lanes_override"], serde_json::Value::Null);
 }
 
 #[test]
