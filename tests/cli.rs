@@ -73,6 +73,34 @@ fn check_compiles_every_mode_from_a_nested_directory() {
 }
 
 #[test]
+fn check_links_a_local_project_from_its_own_wesl_root() {
+    let project = fixture();
+    let root = project.path();
+    let dep = root.join("vendor/crates/math");
+    fs::create_dir_all(&dep).unwrap();
+    fs::write(
+        dep.join("wesl.toml"),
+        "edition = \"2026_pre\"\nroot = \"../../src\"\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("vendor/src")).unwrap();
+    fs::rename(
+        root.join("shaders/math/div.wesl"),
+        root.join("vendor/src/div.wesl"),
+    )
+    .unwrap();
+    edit(
+        root,
+        "wesl.toml",
+        "root = \"shaders\"",
+        "[dependencies]\nops = { path = \"vendor/crates/math\" }",
+    );
+    edit(root, "shaders/math/div.test.wesl", "basic::math::", "ops::");
+    let output = niffer(&root.join("shaders/math"), &["check"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+#[test]
 fn check_reports_modules_without_tests_in_any_mode() {
     let project = fixture();
     edit(

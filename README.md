@@ -330,8 +330,20 @@ If neither provides a name, set `[library] name`. Invalid manifests are errors
 when niffer reads them.
 
 Within tests, `package::` refers to test modules. Import library code with its
-library name, and list all dependencies under `[packages]`, including those
-declared in `wesl.toml`.
+library name, and declare local projects in **`wesl.toml`**:
+
+```toml
+[dependencies]
+otherlib = { path = "../otherlib" }
+```
+
+Here `otherlib::math` resolves under the `root` in `../otherlib/wesl.toml`,
+or under `../otherlib/shaders` by default. Paths are relative to the
+declaring manifest. No Cargo lookup is needed for local paths.
+
+List each project you import, including shared dependencies. Niffer reads
+direct path dependencies only. Use `[packages]` in **`niffer.toml`** for
+other dependencies or to override a WESL path for tests.
 
 Each `[packages]` entry is either a directory of shader sources or a Cargo
 package, written `{ cargo = "crate-name" }`. For a Cargo package, niffer runs

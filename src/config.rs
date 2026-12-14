@@ -42,8 +42,17 @@
 //! reads must be valid, including `package.json` when used for name lookup.
 //!
 //! Within tests, `package::` is reserved for test modules. Choose a unique name
-//! for each library import. List all dependencies under `[packages]`, including
-//! those declared in `wesl.toml`.
+//! for each library import. Declare local projects in `wesl.toml`:
+//!
+//! ```toml
+//! [dependencies]
+//! otherlib = { path = "../otherlib" }
+//! ```
+//!
+//! The path points to a project directory. Its `wesl.toml` selects the shader
+//! root, which defaults to `shaders`. Only direct path dependencies are loaded.
+//! Use `niffer.toml`'s `[packages]` for other imports or to override a path
+//! for testing. A string in `[packages]` points directly to shader sources.
 //!
 //! ## Shader packages from Cargo dependencies
 //!
@@ -213,6 +222,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use wesl::resolver::{FileResolver, Router};
+use wesl::toml_cfg::{DependenciesConfig, DependencySpec, WeslToml};
 
 /// A failure to find, read, or interpret project settings.
 #[derive(Debug, thiserror::Error)]
@@ -323,6 +333,14 @@ pub enum ConfigError {
         /// Versions of all matching packages; values may repeat for different sources.
         versions: Vec<String>,
     },
+    /// A local WESL dependency has no shader directory at its configured root.
+    #[error("package `{name}`: no shader directory at {}", .path.display())]
+    NoLocalShaderRoot {
+        /// Import name from the project's `wesl.toml`.
+        name: String,
+        /// Expected shader directory in the dependency.
+        path: PathBuf,
+    },
     /// A Cargo package's shader path is missing or is not a directory. Check
     /// its `wesl.toml` root, or its `shaders` directory if it has no `wesl.toml`.
     #[error(
@@ -417,6 +435,7 @@ impl Project {
     /// - A settings file or manifest being read is unreadable or invalid.
     /// - `niffer.toml` contains unknown keys or invalid size override paths.
     /// - Import names are duplicated or use the reserved name `package`.
+    /// - A local WESL dependency has no shader directory.
     /// - Cargo fails to list packages, a `cargo` entry has no unique match, or
     ///   the matched package has no shader directory. See
     ///   [Cargo dependencies](self#shader-packages-from-cargo-dependencies).
@@ -426,7 +445,7 @@ impl Project {
     pub fn load(dir: &Path) -> Result<Self, ConfigError> {
         let dir = std::path::absolute(dir).map_err(ConfigError::CurrentDir)?;
 
-        let wesl_root = shader_root(&dir)?;
+        let (wesl_root, dependencies) = wesl_project(&dir)?;
 
         // Missing niffer settings leave the defaults in place.
         let config_file = dir.join(CONFIG_FILE);
@@ -444,13 +463,30 @@ impl Project {
             None => package_name(&dir)?.ok_or(ConfigError::NoLibraryName)?,
         };
         let mut packages = BTreeMap::from([(library, wesl_root.clone())]);
+        // Merge before resolving paths so a test override can replace an
+        // absent checkout. Shared imports have one definition across the suite.
+        let mut entries = config.packages;
+        if let DependenciesConfig::Manual(deps) = dependencies {
+            for (name, spec) in deps {
+                if let DependencySpec::Path(path) = spec {
+                    entries.entry(name).or_insert(PackageEntry::Project(path));
+                }
+            }
+        }
         let mut cargo = None;
-        for (name, entry) in config.packages {
+        for (name, entry) in entries {
             if packages.contains_key(&name) {
                 return Err(ConfigError::DuplicatePackage(name));
             }
             let path = match entry {
                 PackageEntry::Path(path) => dir.join(path),
+                PackageEntry::Project(path) => {
+                    let (root, _) = wesl_project(&dir.join(path))?;
+                    if !root.is_dir() {
+                        return Err(ConfigError::NoLocalShaderRoot { name, path: root });
+                    }
+                    root
+                }
                 PackageEntry::Cargo(CargoEntry { cargo: krate }) => {
                     // Run Cargo once, and only if some entry needs it.
                     let metadata = match &mut cargo {
@@ -585,23 +621,17 @@ fn parse_file<T>(
     })
 }
 
-// Resolve the shader root relative to `dir`, using `wesl.toml` when present
-// and `shaders` otherwise. Reading or parsing failures are errors; checking
-// whether the resulting directory exists is left to the caller.
-fn shader_root(dir: &Path) -> Result<PathBuf, ConfigError> {
-    let wesl_file = dir.join(WESL_FILE);
-    let root = if wesl_file.is_file() {
-        wesl::toml_cfg::WeslToml::from_file(&wesl_file)
-            .map_err(|e| ConfigError::Parse {
-                path: wesl_file.clone(),
-                message: e.to_string(),
-            })?
-            .package
-            .root
-    } else {
-        PathBuf::from("shaders")
-    };
-    Ok(dir.join(root))
+// Resolve each root relative to its own manifest. The caller decides which
+// dependencies to mount and whether the directory must already exist.
+fn wesl_project(dir: &Path) -> Result<(PathBuf, DependenciesConfig), ConfigError> {
+    let file = dir.join(WESL_FILE);
+    if !file.is_file() {
+        return Ok((dir.join("shaders"), DependenciesConfig::None));
+    }
+    let manifest = parse_file(&file, |text| {
+        WeslToml::parse_str(text).map_err(|e| e.to_string())
+    })?;
+    Ok((dir.join(manifest.package.root), manifest.dependencies))
 }
 
 // Use the executable in `CARGO` when set; otherwise find `cargo` on PATH.
@@ -682,7 +712,7 @@ fn cargo_shader_root(
         .manifest_path
         .parent()
         .unwrap_or_else(|| Path::new("."));
-    let root = shader_root(package_dir)?;
+    let (root, _) = wesl_project(package_dir)?;
     if !root.is_dir() {
         return Err(ConfigError::NoShaderRoot {
             name: name.to_owned(),
@@ -767,6 +797,9 @@ struct ConfigFile {
 enum PackageEntry {
     Path(PathBuf),
     Cargo(CargoEntry),
+    // Only wesl.toml paths name project directories.
+    #[serde(skip)]
+    Project(String),
 }
 
 // The `{ cargo = "package-name" }` form of a dependency; extra keys are rejected.
@@ -851,6 +884,34 @@ mod tests {
         assert!(project.compile_files().unwrap().is_none());
         assert_eq!(project.suite.modes, [Mode::new("default")]);
         assert_eq!(project.suite.sizes, Suite::default().sizes);
+    }
+
+    #[test]
+    fn local_dependencies_use_default_roots_and_allow_test_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        write_all(
+            dir.path(),
+            &[
+                CARGO,
+                (
+                    WESL_FILE,
+                    r#"edition = "2026_pre"
+                [dependencies]
+                local = { path = "vendor/local" }
+                other = { path = "missing" }
+            "#,
+                ),
+                ("vendor/local/shaders/math.wesl", ""),
+            ],
+        );
+        let root = std::path::absolute(dir.path()).unwrap();
+        let err = Project::load(&root).unwrap_err();
+        assert!(matches!(err, ConfigError::NoLocalShaderRoot { name, path }
+            if name == "other" && path == root.join("missing/shaders")));
+
+        let loaded = load_with_packages(&root, "other = \"fixtures\"").unwrap();
+        assert_eq!(loaded.packages["other"], root.join("fixtures"));
+        assert_eq!(loaded.packages["local"], root.join("vendor/local/shaders"));
     }
 
     #[test]
