@@ -114,7 +114,7 @@
 //! synchronize. Each invocation is called a lane. Choose a signature based on
 //! the inputs your test needs:
 //!
-//! - **No arguments:** run once using [`CompileOptions::invocation`].
+//! - **No arguments:** run one lane per workgroup using [`CompileOptions::invocation`].
 //! - **One `u32` argument:** run on every lane at each size in
 //!   [`CompileOptions::workgroups`]. The argument is the lane index, starting at zero.
 //! - **One struct argument:** receive GPU builtin values on every lane at each
@@ -122,7 +122,17 @@
 //!   one `@builtin(local_invocation_index)` member. Struct and member names
 //!   are up to you.
 //!
-//! Every lane must return the expected value. Other signatures are not supported.
+//! Tests and setup functions can also take any of these `vec3u` parameters,
+//! alone or alongside a lane or context, in any order:
+//!
+//! - `@builtin(workgroup_id)` and `@builtin(num_workgroups)` for the current grid.
+//! - `@builtin(global_invocation_id)` and `@builtin(local_invocation_id)` for
+//!   individual invocations.
+//!
+//! A `u32` lane can explicitly use `@builtin(local_invocation_index)`. Supply
+//! each builtin only once across arguments and struct members. Tests with
+//! any arguments run at each configured workgroup size. All lanes must
+//! return the expected value.
 //!
 //! ## Workgroup tests
 //!
@@ -236,8 +246,8 @@
 //! ```
 //!
 //! Setup functions must be declared in the test module, have a name without
-//! the `test_` prefix, and return nothing. They may take no argument, a `u32`
-//! lane index, or a builtin struct, independently of the test's signature.
+//! the `test_` prefix, and return nothing. They can use the same inputs as
+//! tests, independently of the test's signature.
 //! Each step uses the test's pipeline override values. Storage writes survive
 //! between steps; private and workgroup memory start fresh for each dispatch.
 //!
@@ -254,8 +264,37 @@
 //!
 //! Invalid declarations fail during compilation. GPU limit checks include
 //! each buffer and the largest workgroup memory requirement across all steps.
-//! Every dispatch runs one workgroup. Testing contention between concurrent
-//! workgroups requires a separate harness that dispatches multiple workgroups.
+//!
+//! ### Dispatch grids
+//!
+//! Set the number of workgroups for a setup step with `@setup(function, x, y, z)`
+//! and for the final test with `@dispatch(x, y, z)`. Each defaults independently
+//! to one workgroup. The three counts must be positive `u32` literals. All
+//! steps use the test's workgroup size. For example, this test dispatches six
+//! writers per lane, followed by one reader per lane.
+//!
+//! ```wesl
+//! @group(1) @binding(0) var<storage, read_write> hits: array<atomic<u32>>;
+//!
+//! fn contribute(lane: u32) {
+//!     atomicAdd(&hits[lane], 1u);
+//! }
+//!
+//! @buffer(hits, 1024u, 0u)
+//! @setup(contribute, 3, 2, 1)
+//! @expects(6u)
+//! fn test_contributions(lane: u32) -> u32 {
+//!     return atomicLoad(&hits[lane]);
+//! }
+//! ```
+//!
+//! Workgroups in one dispatch can execute in any order. Use separate steps
+//! for dependencies between groups. Size shared buffers for all writers.
+//! Each dimension must fit the device limit. Test results must fit both
+//! the device's storage buffer limits and `u32` word indexing.
+//! [Results](TestOutcome::actual) are ordered by workgroup (X fastest,
+//! then Y, then Z) and then by local lane. [Failures](Failure) include
+//! the workgroup coordinates and the local lane.
 //!
 //! # Compiling and running from Rust
 //!

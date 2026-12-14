@@ -41,7 +41,7 @@ pub struct Suite {
     /// Feature-flag combinations to test. Provide at least one mode, with
     /// distinct names. Each test module must have tests in at least one mode.
     pub modes: Vec<Mode>,
-    /// Required lane counts for tests taking a lane index or builtin struct.
+    /// Required lane counts per workgroup for tests with arguments.
     /// Values must be positive and unique. Exceeding a resource limit checked
     /// before execution is an error. Missing subgroup support still skips tests.
     pub sizes: Vec<u32>,
@@ -189,7 +189,7 @@ impl Suite {
     /// without using a GPU or running tests.
     ///
     /// Workgroup tests compile at every required and optional size; tests with
-    /// no arguments use one lane. Each input module must declare a test enabled
+    /// no arguments use one lane per group. Each module must declare a test enabled
     /// in at least one mode. Supply source text and imports through `input`'s
     /// resolver, then call [`CompiledSuite::run`] on the result to execute tests.
     ///

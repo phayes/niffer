@@ -27,6 +27,16 @@ pub enum LimitError {
         /// Number of lanes requested by the test.
         size: u32,
     },
+    /// A test or setup dispatch exceeds the per-axis workgroup limit.
+    #[error(
+        "dispatch {dispatch:?} exceeds the device limit of {supported} workgroups per dimension"
+    )]
+    Dispatch {
+        /// Workgroup counts along X, Y and Z.
+        dispatch: [u32; 3],
+        /// Largest supported count on any one axis.
+        supported: u32,
+    },
     /// The test or a setup step needs more memory shared between lanes than the device allows.
     #[error("workgroup storage requires {required} bytes, device supports {supported}")]
     WorkgroupStorage {
@@ -91,7 +101,7 @@ impl Runner {
 
     /// Checks whether the test's known requirements fit this device.
     ///
-    /// Checks subgroup support, lane count, shared workgroup memory (including
+    /// Checks subgroup support, lane count, dispatch dimensions, workgroup memory (including
     /// setup steps), and storage and result buffer sizes without running GPU work.
     /// [`Self::run`] also validates the shader and creates its GPU resources;
     /// either step may fail after this check passes.
@@ -186,8 +196,8 @@ impl Runner {
     ///         match &outcome.status {
     ///             Status::Failed { failures, .. } => {
     ///                 for failure in failures {
-    ///                     eprintln!("{:?}, lane {}, {:?}: expected {}, received {}",
-    ///                         outcome.id, failure.lane,
+    ///                     eprintln!("{:?}, group {:?}, lane {}, {:?}: expected {}, received {}",
+    ///                         outcome.id, failure.workgroup, failure.lane,
     ///                         outcome.expected.shape.component(failure.index),
     ///                         failure.expected, failure.actual);
     ///                 }
@@ -392,7 +402,11 @@ impl Runner {
                         self.storage_bind_group(&pipeline, &step.bindings, &storage),
                     ]
                 };
-                (pipeline, groups)
+                PreparedStep {
+                    pipeline,
+                    groups,
+                    dispatch: step.dispatch,
+                }
             })
             .collect();
 
@@ -417,7 +431,11 @@ impl Runner {
         if let Some(error) = pop_error(scope) {
             bail!("GPU rejected the test harness: {error}");
         }
-        steps.push((pipeline, groups));
+        steps.push(PreparedStep {
+            pipeline,
+            groups,
+            dispatch: test.dispatch,
+        });
         Ok(Prepared {
             steps,
             results,
@@ -492,8 +510,8 @@ impl Runner {
         })
     }
 
-    // Submit one workgroup per prepared pipeline, after its setup steps, and
-    // wait for the results. Return each dispatch's result words in input
+    // Submit each test after its setup steps and wait for the results.
+    // Return each test's result words in input
     // order, or an error if the device rejects the commands, or waiting for
     // the GPU or reading a buffer fails. Empty input returns no results.
     fn submit(&self, prepared: &[&Prepared]) -> Result<Vec<Vec<u32>>> {
@@ -510,12 +528,13 @@ impl Runner {
             // Each test's setup steps run first, as separate dispatches, so
             // later steps and the test see their storage writes.
             for ready in prepared {
-                for (pipeline, groups) in &ready.steps {
-                    pass.set_pipeline(pipeline);
-                    for (index, group) in groups.iter().enumerate() {
+                for step in &ready.steps {
+                    pass.set_pipeline(&step.pipeline);
+                    for (index, group) in step.groups.iter().enumerate() {
                         pass.set_bind_group(index as u32, group, &[]);
                     }
-                    pass.dispatch_workgroups(1, 1, 1);
+                    let [x, y, z] = step.dispatch;
+                    pass.dispatch_workgroups(x, y, z);
                 }
             }
         }
@@ -579,11 +598,17 @@ fn pop_error(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
 struct Prepared {
     // Each dispatch's pipeline and bind groups, indexed by group: the setup
     // steps in order, then the test entry point.
-    steps: Vec<(wgpu::ComputePipeline, Vec<wgpu::BindGroup>)>,
+    steps: Vec<PreparedStep>,
     results: wgpu::Buffer,
     readback: wgpu::Buffer,
     // Size in bytes of both `results` and `readback`.
     size: u64,
+}
+
+struct PreparedStep {
+    pipeline: wgpu::ComputePipeline,
+    groups: Vec<wgpu::BindGroup>,
+    dispatch: [u32; 3],
 }
 
 // Request only the capabilities the runner uses, preserving defaults elsewhere.
@@ -591,6 +616,7 @@ fn compute_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
     wgpu::Limits {
         max_compute_invocations_per_workgroup: adapter.max_compute_invocations_per_workgroup,
         max_compute_workgroup_size_x: adapter.max_compute_workgroup_size_x,
+        max_compute_workgroups_per_dimension: adapter.max_compute_workgroups_per_dimension,
         max_compute_workgroup_storage_size: adapter.max_compute_workgroup_storage_size,
         max_buffer_size: adapter.max_buffer_size,
         max_storage_buffer_binding_size: adapter.max_storage_buffer_binding_size,
@@ -638,6 +664,15 @@ fn check_test_limits(test: &PlannedTest, limits: &wgpu::Limits) -> Result<(), Li
         || size > limits.max_compute_workgroup_size_x
     {
         return Err(LimitError::WorkgroupSize { size });
+    }
+    let supported = limits.max_compute_workgroups_per_dimension;
+    for dispatch in test.setup_dispatches().chain([test.dispatch()]) {
+        if dispatch.iter().any(|&count| count > supported) {
+            return Err(LimitError::Dispatch {
+                dispatch,
+                supported,
+            });
+        }
     }
     let supported = limits.max_compute_workgroup_storage_size;
     if test.workgroup_storage_bytes() > u64::from(supported) {
@@ -884,10 +919,83 @@ mod tests {
     }
 
     #[test]
+    fn grid_limits_cover_setup_and_test_and_only_the_test_returns_results() {
+        use crate::{CompileOptions, Configuration, TestInput};
+        let mut resolver = wesl::resolver::VirtualResolver::new();
+        let path = "package::grid".parse::<wesl::syntax::ModulePath>().unwrap();
+        resolver.add_module(
+            path.clone(),
+            r#"
+            fn fill() {}
+            @setup(fill, 1, 5, 1) @dispatch(2, 1, 3)
+            @expects(vec2u()) fn test_grid(lane: u32) -> vec2u { return vec2u(); }
+            @dispatch(1, 1, 6)
+            @expects(0u) fn test_large(lane: u32) -> u32 { return 0u; }
+        "#
+            .into(),
+        );
+        let suite = crate::compile(
+            &TestInput {
+                resolver: &resolver,
+                modules: vec![path],
+            },
+            &CompileOptions {
+                workgroups: vec![Configuration::new("four", 4)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let find = |name| {
+            suite.plans[0]
+                .1
+                .tests()
+                .iter()
+                .find(|t| t.id().function == name)
+                .unwrap()
+        };
+        let mut test = find("test_grid").clone();
+        let mut limits = wgpu::Limits {
+            max_compute_workgroups_per_dimension: 4,
+            ..Default::default()
+        };
+        let error = LimitError::Dispatch {
+            dispatch: [1, 5, 1],
+            supported: 4,
+        };
+        assert_eq!(check_test_limits(&test, &limits), Err(error.clone()));
+        assert!(matches!(
+            preflight(&test, &limits, false),
+            Some(Status::Errored { .. })
+        ));
+        test.required = false;
+        assert_eq!(
+            preflight(&test, &limits, false),
+            Some(Status::Skipped(SkipReason::DeviceLimit(error)))
+        );
+        limits.max_compute_workgroups_per_dimension = 5;
+        assert_eq!(
+            check_test_limits(find("test_large"), &limits),
+            Err(LimitError::Dispatch {
+                dispatch: [1, 1, 6],
+                supported: 5
+            })
+        );
+        // Six groups of four lanes, two words per lane.
+        limits.max_buffer_size = 192;
+        check_test_limits(&test, &limits).unwrap();
+        limits.max_buffer_size = 191;
+        assert_eq!(
+            check_test_limits(&test, &limits),
+            Err(LimitError::ResultBuffer { bytes: 192 })
+        );
+    }
+
+    #[test]
     fn device_request_enables_adapter_compute_resources() {
         let adapter = wgpu::Limits {
             max_compute_invocations_per_workgroup: 1024,
             max_compute_workgroup_size_x: 1024,
+            max_compute_workgroups_per_dimension: 100_000,
             max_compute_workgroup_storage_size: 32768,
             max_buffer_size: 1 << 30,
             max_storage_buffer_binding_size: 1 << 29,
@@ -903,6 +1011,7 @@ mod tests {
         let requested = compute_limits(&adapter);
         assert_eq!(requested.max_compute_invocations_per_workgroup, 1024);
         assert_eq!(requested.max_compute_workgroup_size_x, 1024);
+        assert_eq!(requested.max_compute_workgroups_per_dimension, 100_000);
         assert_eq!(requested.max_compute_workgroup_storage_size, 32768);
         assert_eq!(requested.max_buffer_size, adapter.max_buffer_size);
         assert_eq!(

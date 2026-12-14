@@ -172,7 +172,17 @@ pub fn write_test_report(
             Vec::from_iter(indices),
             result.expected.components.len()
         );
-        if actual.len() > 1 {
+        if result.dispatch != [1; 3] {
+            // Components from the same invocation are consecutive in readback order.
+            let count = failures
+                .chunk_by(|a, b| a.workgroup == b.workgroup && a.lane == b.lane)
+                .count();
+            summary.push_str(&format!(
+                " in {count} of {} invocations across grid {:?}",
+                actual.len(),
+                result.dispatch
+            ));
+        } else if actual.len() > 1 {
             let lanes: BTreeSet<_> = failures.iter().map(|f| f.lane).collect();
             let shown = lanes
                 .iter()
@@ -191,9 +201,13 @@ pub fn write_test_report(
         // Limit detailed mismatches to keep large workgroup failures readable.
         writeln!(out, "  FAIL {} ({summary})", result.id.function)?;
         for failure in failures.iter().take(SHOWN) {
+            write!(out, "    ")?;
+            if result.dispatch != [1; 3] {
+                write!(out, "workgroup {:?}, ", failure.workgroup)?;
+            }
             writeln!(
                 out,
-                "    lane {} {:?}: expected {}, received {}",
+                "lane {} {:?}: expected {}, received {}",
                 failure.lane,
                 result.expected.shape.component(failure.index),
                 failure.expected,
@@ -241,6 +255,7 @@ mod tests {
         let failures: Vec<_> = failing
             .iter()
             .map(|&lane| Failure {
+                workgroup: [0; 3],
                 lane,
                 index: 0,
                 actual: ScalarValue::Bool(false),
@@ -248,6 +263,7 @@ mod tests {
             })
             .collect();
         TestOutcome {
+            dispatch: [1; 3],
             id: id(function, &format!("workgroup_size={lanes}")),
             expected: value(true),
             status: if failures.is_empty() {

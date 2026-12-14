@@ -44,3 +44,22 @@ fn test_fill_value() -> array<u32, 3> {
 fn test_bucket_of() -> vec4u {
     return vec4u(bucket_of(0u, 100u, 4u), bucket_of(25u, 100u, 4u), bucket_of(99u, 100u, 4u), bucket_of(500u, 100u, 4u));
 }
+
+// Four workgroups contribute to the same histogram. Each group sends
+// half its lanes (rounded up) to its own bucket and the rest to the next.
+fn count_neighbors(lane: u32, @builtin(workgroup_id) id: vec3u,
+                   @builtin(num_workgroups) grid: vec3u) {
+    let group = id.x + grid.x * id.y;
+    let bucket = (group + lane % 2u) % 4u;
+    atomicAdd(&counts[bucket], 1u);
+}
+
+// Check each bucket in its own workgroup after all increments finish.
+@buffer(counts, 4u, 0u)
+@buffer_view(counts_view, counts)
+@setup(count_neighbors, 2, 2, 1)
+@dispatch(4, 1, 1)
+@expects(true)
+fn test_shared_histogram(@builtin(workgroup_id) id: vec3u) -> bool {
+    return counts_view[id.x] == WORKGROUP_SIZE;
+}

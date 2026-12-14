@@ -21,6 +21,8 @@ pub struct PlannedTest {
     pub(crate) id: TestId,
     pub(crate) source_range: std::ops::Range<usize>,
     pub(crate) workgroup_size: u32,
+    pub(crate) dispatch: [u32; 3],
+    pub(crate) result_words: u32,
     pub(crate) required: bool,
     pub(crate) workgroup_storage_bytes: u64,
     pub(crate) enable_subgroups: bool,
@@ -29,7 +31,7 @@ pub struct PlannedTest {
     pub(crate) entry_point: String,
     pub(crate) constants: Vec<(String, f64)>,
     // Generated override name that the runner sets to workgroup_size.
-    // None for single-invocation tests, whose shader specifies a size of 1.
+    // None for tests without arguments, whose shader specifies a size of 1.
     pub(crate) lanes_key: Option<String>,
     // Fresh storage buffers for this test and its setup dispatches.
     pub(crate) buffers: Vec<TestBuffer>,
@@ -47,6 +49,7 @@ pub(crate) struct TestBuffer {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Step {
+    pub(crate) dispatch: [u32; 3],
     pub(crate) entry_point: String,
     pub(crate) bindings: Vec<(u32, usize)>,
 }
@@ -61,13 +64,20 @@ impl PlannedTest {
     pub fn source_range(&self) -> std::ops::Range<usize> {
         self.source_range.clone()
     }
-    /// Returns how many GPU lanes execute this test.
+    /// Workgroup counts along X, Y and Z for the test itself.
+    pub fn dispatch(&self) -> [u32; 3] {
+        self.dispatch
+    }
+    /// Workgroup counts for each setup step in execution order.
+    pub fn setup_dispatches(&self) -> impl ExactSizeIterator<Item = [u32; 3]> + '_ {
+        self.setup.iter().map(|step| step.dispatch)
+    }
+    /// Returns how many GPU lanes execute in each workgroup.
     pub fn workgroup_size(&self) -> u32 {
         self.workgroup_size
     }
-    /// Returns `true` if the test takes a lane index or a struct of GPU builtin
-    /// values and runs as a workgroup (a group of GPU lanes).
-    /// Returns `false` for a test with no arguments, which runs on one lane.
+    /// Returns `true` for tests with arguments, run at the configured workgroup sizes.
+    /// A test with no arguments runs one lane per workgroup.
     /// A workgroup test still returns `true` when its configured size is one.
     pub fn is_workgroup(&self) -> bool {
         self.lanes_key.is_some()
@@ -120,11 +130,11 @@ impl PlannedTest {
     }
     // Total result words: one 32-bit word per returned component per lane.
     pub(crate) fn slots(&self) -> usize {
-        self.workgroup_size as usize * self.expected.components.len()
+        self.result_words as usize
     }
     // Bytes needed for all lanes' results, with four bytes per component.
     pub(crate) fn result_bytes(&self) -> u64 {
-        u64::from(self.workgroup_size) * self.expected.components.len() as u64 * 4
+        u64::from(self.result_words) * 4
     }
 }
 

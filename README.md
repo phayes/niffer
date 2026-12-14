@@ -12,7 +12,7 @@ Choose `niffer` when you need these features. This also doubles as a list for wh
 
  - Expect values for i32, bool, matrices and arrays
  - Lane tests across workgroup sizes and modes
- - Setup dispatches and shared buffers
+ - Independent 3D dispatch grids for setup steps and tests sharing buffers
  - Buffers sized and filled from literals
  - Failure output shows the actual value and expected value
 
@@ -105,10 +105,12 @@ fn test_square_root() -> bool {
 A workgroup is a group of GPU invocations that can share memory and
 synchronize. Each invocation is called a lane.
 
-- A test with no arguments runs once.
+- A test with no arguments runs one lane per workgroup.
 - A test with one `u32` argument runs on every lane. The argument is the lane
   index, starting at zero, and every lane must return the expected value.
-- Workgroup tests repeat at each configured workgroup size.
+- Tests with arguments repeat at each configured workgroup size. You can
+  pass a struct of builtin inputs containing `@builtin(local_invocation_index)`
+  in place of the lane index.
 
 Each test starts with fresh private and workgroup memory.
 
@@ -127,6 +129,45 @@ Buffers support `array<u32>` and `array<atomic<u32>>`. Setup functions return
 nothing and take the same supported argument forms as tests. Size buffers for
 the largest workgroup you run. Other resource bindings, such as textures and
 uniforms, are not supported.
+
+### Run multiple workgroups
+
+Use `@setup(function, x, y, z)` to choose the number of workgroups for a
+setup step. Use `@dispatch(x, y, z)` for the test itself. Each grid defaults
+independently to `(1, 1, 1)`. Supply all three counts as positive integer
+literals. Workgroup size still comes from the test configuration.
+
+Here six workgroups write to three counters. A second dispatch checks each
+counter after both contributing workgroups have finished.
+
+```wesl
+import examples::context::WORKGROUP_SIZE;
+
+@group(1) @binding(0) var<storage, read_write> counts: array<atomic<u32>>;
+
+fn count(@builtin(workgroup_id) id: vec3u) {
+    atomicAdd(&counts[id.x], 1u);
+}
+
+@buffer(counts, 3u, 0u)
+@setup(count, 3, 2, 1)
+@dispatch(3, 1, 1)
+@expects(true)
+fn test_counts(@builtin(workgroup_id) id: vec3u) -> bool {
+    return atomicLoad(&counts[id.x]) == 2u * WORKGROUP_SIZE;
+}
+```
+
+Tests and setup functions can take `@builtin(workgroup_id)`,
+`@builtin(num_workgroups)`, `@builtin(global_invocation_id)` and
+`@builtin(local_invocation_id)` as `vec3u` arguments, alongside a lane or
+builtin struct. Supply each builtin only once. A lane index starts at zero
+in each workgroup. Every lane in every group must pass. Failure details
+include the workgroup coordinates and local lane.
+
+Size shared storage for the whole dispatch. Workgroups may run in any order.
+Use separate setup steps for phases that depend on all earlier writes.
+See the [histogram example](examples/shaders/storage/histogram.test.wesl).
 
 ## Use the CLI
 
@@ -203,7 +244,10 @@ niffer needs, with one entry per test and configuration: the entry point and
 workgroup size, the size `override` and other override values, the expected
 words each lane writes to the results buffer at `@group(0) @binding(0)`, each
 `@buffer` allocation's size and fill value, which `@group(1)` bindings use which
-allocation, and the setup entry points in the order to dispatch them. Compare
+allocation, and the setup entry points in the order to dispatch them.
+Each test and setup entry has a `dispatch` array of X, Y and Z workgroup
+counts. Results are contiguous by local lane within each workgroup, with
+workgroups ordered by X fastest, then Y, then Z. Compare
 `f32` results numerically, so that positive and negative zero are equal and NaN
 never matches. The API documentation of `write_wgsl` describes every field.
 

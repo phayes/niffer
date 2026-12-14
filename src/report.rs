@@ -116,6 +116,8 @@ pub enum Component {
 /// One component that did not match the expectation on one lane.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Failure {
+    /// Workgroup coordinates in the test dispatch, in X, Y, Z order.
+    pub workgroup: [u32; 3],
     /// Zero-based local invocation index.
     pub lane: u32,
     /// Zero-based index of the mismatched value in [`Value::components`].
@@ -159,14 +161,14 @@ impl fmt::Display for SkipReason {
 pub enum Status {
     /// Every component on every lane matched the expectation.
     Passed {
-        /// Returned values indexed by lane.
+        /// Returned values in workgroup and lane order.
         actual: Vec<Value>,
     },
     /// The test ran and at least one component differed from the expectation.
     Failed {
-        /// Returned values indexed by lane, including successful lanes.
+        /// Returned values in workgroup and lane order, including successful lanes.
         actual: Vec<Value>,
-        /// Every mismatched component, ordered by lane and then component.
+        /// Every mismatched component, ordered by workgroup, lane and component.
         failures: Vec<Failure>,
     },
     /// The test could not be completed or its results could not be read.
@@ -181,6 +183,8 @@ pub enum Status {
 /// The result of one test function with one execution configuration.
 #[derive(Clone, Debug)]
 pub struct TestOutcome {
+    /// Workgroup counts along X, Y and Z for the test dispatch.
+    pub dispatch: [u32; 3],
     /// Source function and execution configuration.
     pub id: TestId,
     /// Expected return value, shared by all lanes.
@@ -193,7 +197,8 @@ impl TestOutcome {
     pub fn passed(&self) -> bool {
         matches!(self.status, Status::Passed { .. })
     }
-    /// Returned values indexed by lane for a passed or failed test.
+    /// Returned values in workgroup order (X varies fastest, then Y, then Z),
+    /// with consecutive local lanes within each workgroup.
     /// Returns `None` for an errored or skipped test.
     pub fn actual(&self) -> Option<&[Value]> {
         match &self.status {
@@ -201,7 +206,7 @@ impl TestOutcome {
             Status::Errored { .. } | Status::Skipped(_) => None,
         }
     }
-    /// Mismatched components, ordered by lane and then component. Empty
+    /// Mismatched components, ordered by workgroup, lane and component. Empty
     /// unless the status is [`Status::Failed`].
     pub fn failures(&self) -> &[Failure] {
         match &self.status {
@@ -256,6 +261,7 @@ impl TestReport {
 pub(crate) fn outcome(test: &PlannedTest, status: Status) -> TestOutcome {
     TestOutcome {
         id: test.id.clone(),
+        dispatch: test.dispatch(),
         expected: test.expected.clone(),
         status,
     }
@@ -271,7 +277,7 @@ pub(crate) fn evaluate(test: &PlannedTest, slots: &[u32]) -> Status {
     );
     let mut actual = Vec::new();
     let mut failures = Vec::new();
-    for (lane, words) in slots
+    for (invocation, words) in slots
         .chunks_exact(test.expected.components.len())
         .enumerate()
     {
@@ -285,8 +291,11 @@ pub(crate) fn evaluate(test: &PlannedTest, slots: &[u32]) -> Status {
             };
             components.push(value);
             if value != expected {
+                let [x, y, _] = test.dispatch();
+                let group = invocation as u32 / test.workgroup_size();
                 failures.push(Failure {
-                    lane: lane as u32,
+                    workgroup: [group % x, group / x % y, group / x / y],
+                    lane: invocation as u32 % test.workgroup_size(),
                     index,
                     actual: value,
                     expected,

@@ -880,7 +880,8 @@ fn configured_overrides(config: &Configuration) -> impl Iterator<Item = &Overrid
 
 struct Case {
     name: String,
-    argument: Argument,
+    arguments: Vec<Argument>,
+    dispatch: [u32; 3],
     expected: Value,
     // Values from the test's `@pipeline_override` attributes, keyed as in
     // `PlannedTest::constants`.
@@ -891,19 +892,31 @@ struct Case {
     // buffer, through `@buffer` or `@buffer_view`.
     assigned: BTreeMap<u32, usize>,
     // The test's `@setup` functions and their arguments, in the order they run.
-    setup: Vec<(String, Argument)>,
+    setup: Vec<Setup>,
+}
+
+struct Setup {
+    function: String,
+    arguments: Vec<Argument>,
+    dispatch: [u32; 3],
 }
 
 // Name of the test attribute that sets a pipeline override for one test.
 const PIPELINE_OVERRIDE: &str = "pipeline_override";
-// Names of the test attributes that give a test storage buffers and setup
-// dispatches: `@buffer(VAR, words, fill)`, `@buffer_view(VIEW, VAR)` and
-// `@setup(FUNCTION)`.
+// Test storage and dispatch attributes.
 const BUFFER: &str = "buffer";
 const BUFFER_VIEW: &str = "buffer_view";
 const SETUP: &str = "setup";
+const DISPATCH: &str = "dispatch";
 // Every attribute the harness reads and removes before validation.
-const TEST_ATTRIBUTES: [&str; 5] = ["expects", PIPELINE_OVERRIDE, BUFFER, BUFFER_VIEW, SETUP];
+const TEST_ATTRIBUTES: [&str; 6] = [
+    "expects",
+    PIPELINE_OVERRIDE,
+    BUFFER,
+    BUFFER_VIEW,
+    SETUP,
+    DISPATCH,
+];
 // The bind group test storage variables use; group 0 belongs to the harness.
 pub(super) const TEST_GROUP: u32 = 1;
 
@@ -917,13 +930,13 @@ struct Resources {
     // Each `@buffer_view`: view variable name, the `@buffer` variable whose
     // memory it shares, and attribute position in the original source.
     views: Vec<(String, String, Span)>,
-    // Each `@setup`: function name and attribute position in the original
-    // source. Functions run in this order before the test.
-    setup: Vec<(String, Span)>,
+    // Setup functions and their independent grids, in execution order.
+    setup: Vec<(String, [u32; 3], Span)>,
+    dispatch: Option<[u32; 3]>,
 }
 
 impl Resources {
-    // Records a `@buffer`, `@buffer_view` or `@setup` attribute and its source
+    // Records a buffer or dispatch attribute and its source
     // position. Returns an error for invalid arguments; ignores other names.
     // Referenced variables and functions are checked later.
     fn record(&mut self, attribute: &str, arguments: &[ExpressionNode], span: Span) -> Result<()> {
@@ -947,12 +960,37 @@ impl Resources {
                     "expected two arguments: a storage variable and the variable whose buffer it shares"
                 )
             }
-            (SETUP, [function]) => self.setup.push((identifier(function, "a function")?, span)),
-            (SETUP, _) => bail!("expected one argument: the function to run"),
+            (SETUP, [function, dimensions @ ..]) => {
+                let grid = if dimensions.is_empty() {
+                    [1; 3]
+                } else {
+                    dispatch_grid(dimensions)?
+                };
+                self.setup
+                    .push((identifier(function, "a function")?, grid, span));
+            }
+            (SETUP, _) => bail!("expected a function, optionally followed by X, Y and Z"),
+            (DISPATCH, dimensions) => {
+                ensure!(self.dispatch.is_none(), "duplicate @dispatch");
+                self.dispatch = Some(dispatch_grid(dimensions)?);
+            }
             _ => {}
         }
         Ok(())
     }
+}
+
+// Empty grids would silently skip the test or one of its setup steps.
+fn dispatch_grid(args: &[ExpressionNode]) -> Result<[u32; 3]> {
+    let [x, y, z] = args else {
+        bail!("expected three workgroup counts (X, Y, Z)");
+    };
+    let count = |arg| {
+        let n = u32_literal(arg).context("workgroup counts must be u32 literals")?;
+        ensure!(n != 0, "workgroup counts must be positive");
+        Ok(n)
+    };
+    Ok([count(x)?, count(y)?, count(z)?])
 }
 
 // Returns the plain name `argument` spells, or an error saying it should be
@@ -1190,57 +1228,71 @@ fn configured_constants(
 }
 
 enum Argument {
-    None,
     Lane,
-    Context { ty: String, lane: String },
-}
-
-impl Argument {
-    fn is_workgroup(&self) -> bool {
-        !matches!(self, Self::None)
-    }
+    Context {
+        ty: String,
+        lane: String,
+        group: Option<String>,
+    },
+    Builtin(&'static str),
 }
 
 // Accept entry-point input structs without depending on a particular library's
 // context name or module path.
-fn context_argument(module: &naga::Module, ty: naga::Handle<naga::Type>) -> Result<Argument> {
-    let naga::TypeInner::Struct { members, .. } = &module.types[ty].inner else {
-        anyhow::bail!("expected a builtin context struct");
+fn context_argument(ty: &naga::Type, seen: &mut HashSet<naga::BuiltIn>) -> Result<Argument> {
+    let naga::TypeInner::Struct { members, .. } = &ty.inner else {
+        bail!("expected a builtin context struct");
     };
-    ensure!(
-        members
-            .iter()
-            .all(|m| matches!(m.binding, Some(naga::Binding::BuiltIn(_)))),
-        "every context member must have a builtin attribute"
-    );
-    let lane = members
-        .iter()
-        .find(|m| m.binding == Some(naga::Binding::BuiltIn(naga::BuiltIn::LocalInvocationIndex)))
-        .context("context requires a local_invocation_index member")?;
+    let mut lane = None;
+    let mut group = None;
+    for member in members {
+        let Some(naga::Binding::BuiltIn(builtin)) = member.binding else {
+            bail!("every context member must have a builtin attribute");
+        };
+        ensure!(seen.insert(builtin), "duplicate builtin input {builtin:?}");
+        match builtin {
+            naga::BuiltIn::LocalInvocationIndex => lane = member.name.clone(),
+            naga::BuiltIn::WorkGroupId => group = member.name.clone(),
+            _ => {}
+        }
+    }
     Ok(Argument::Context {
-        ty: module.types[ty]
-            .name
-            .clone()
-            .context("context must have a type name")?,
-        lane: lane.name.clone().context("context lane must have a name")?,
+        group,
+        ty: ty.name.clone().context("context must have a type name")?,
+        lane: lane.context("context requires a local_invocation_index member")?,
     })
 }
 
-// Returns how the harness passes the lane to `function`: nothing, a `u32`
-// lane index, or a struct of builtins.
-fn argument(module: &naga::Module, function: &naga::Function) -> Result<Argument> {
-    match function.arguments.as_slice() {
-        [] => Ok(Argument::None),
-        [arg] if module.types[arg.ty].inner == naga::TypeInner::Scalar(naga::Scalar::U32) => {
-            Ok(Argument::Lane)
-        }
-        [arg] if matches!(module.types[arg.ty].inner, naga::TypeInner::Struct { .. }) => {
-            context_argument(module, arg.ty).context("invalid test context")
-        }
-        _ => bail!(
-            "test functions take no arguments, or one `lane: u32` argument, or one builtin context struct"
-        ),
+// Forward directly bound inputs alongside an optional lane or context.
+fn arguments(module: &naga::Module, function: &naga::Function) -> Result<Vec<Argument>> {
+    use naga::{Binding::BuiltIn, BuiltIn as B, TypeInner};
+    let mut inputs = Vec::new();
+    let mut seen = HashSet::new();
+    for arg in &function.arguments {
+        let ty = &module.types[arg.ty].inner;
+        let builtin = match arg.binding {
+            Some(BuiltIn(b)) => b,
+            None if *ty == TypeInner::Scalar(naga::Scalar::U32) => B::LocalInvocationIndex,
+            None if matches!(ty, TypeInner::Struct { .. }) => {
+                inputs.push(
+                    context_argument(&module.types[arg.ty], &mut seen)
+                        .context("invalid test context")?,
+                );
+                continue;
+            }
+            _ => bail!("expected a u32 lane, a builtin context struct or a dispatch builtin"),
+        };
+        ensure!(seen.insert(builtin), "duplicate builtin input {builtin:?}");
+        inputs.push(match builtin {
+            B::LocalInvocationIndex => Argument::Lane,
+            B::WorkGroupId => Argument::Builtin("workgroup_id"),
+            B::NumWorkGroups => Argument::Builtin("num_workgroups"),
+            B::GlobalInvocationId => Argument::Builtin("global_invocation_id"),
+            B::LocalInvocationId => Argument::Builtin("local_invocation_id"),
+            _ => bail!("unsupported dispatch builtin {builtin:?}"),
+        });
     }
+    Ok(inputs)
 }
 
 // Plans a test's buffers and assigns them to shader storage variables.
@@ -1306,14 +1358,14 @@ fn assign_buffers(
     Ok((buffers, assigned))
 }
 
-// Returns the setup function `name` and how the harness passes it the lane.
+// Validate the setup function and determine its entry-point inputs.
 // It must be declared in the test module itself, not be a test, and return
 // nothing.
 fn setup_function(
     module: &naga::Module,
     roots: &BTreeMap<String, std::ops::Range<usize>>,
     name: &str,
-) -> Result<(String, Argument)> {
+) -> Result<Vec<Argument>> {
     ensure!(
         roots.contains_key(name),
         "`{name}` is not a function declared in this test module"
@@ -1331,7 +1383,7 @@ fn setup_function(
         function.result.is_none(),
         "setup functions must not return a value"
     );
-    Ok((name.to_owned(), argument(module, function)?))
+    arguments(module, function)
 }
 
 // Planned tests or a compilation error for one module, plus override lookup results.
@@ -1461,7 +1513,7 @@ fn annotate(linked_module: &mut Linked, options: &CompileOptions) -> Result<Anno
                             span,
                         });
                     }
-                    BUFFER | BUFFER_VIEW | SETUP => {
+                    BUFFER | BUFFER_VIEW | SETUP | DISPATCH => {
                         resources
                             .entry(name.clone())
                             .or_default()
@@ -1492,6 +1544,27 @@ fn annotate(linked_module: &mut Linked, options: &CompileOptions) -> Result<Anno
             harness: None,
         },
     )?;
+
+    // Keep the bindings in the parsed signatures for harness generation.
+    // Only the generated entry points can carry them in the final WGSL.
+    // A setup function can remain linked when its test is disabled by @if.
+    let mut stripped = false;
+    for declaration in &mut syntax.global_declarations {
+        if let GlobalDeclaration::Function(f) = declaration.node_mut() {
+            for param in &mut f.parameters {
+                param.attributes.retain(|attr| {
+                    let builtin = matches!(attr.node(), Attribute::Builtin(_));
+                    stripped |= builtin;
+                    !builtin
+                });
+            }
+        }
+    }
+    let linked = if stripped {
+        LinkedSource::new(syntax)
+    } else {
+        linked
+    };
 
     // Look up each distinct configured reference once for this test module.
     let mut resolved: Vec<(OverrideRef, Resolution)> = Vec::new();
@@ -1576,7 +1649,7 @@ fn plan_module(
         };
         // Report an invalid signature or missing `@expects` at the test declaration.
         let test_error = |message: String| test_error(sources, roots, name, message);
-        let argument = argument(&module, function)
+        let arguments = arguments(&module, function)
             .map_err(|error| test_error(format!("{name}: invalid test signature: {error:#}")))?;
         let result = function
             .result
@@ -1619,19 +1692,26 @@ fn plan_module(
         let setup = declared
             .setup
             .iter()
-            .map(|(setup, span)| {
-                setup_function(&module, roots, setup).map_err(|error| {
-                    sources.attribute_error(
-                        name,
-                        *span,
-                        format!("invalid @{SETUP}({setup}): {error:#}"),
-                    )
-                })
+            .map(|(setup, dispatch, span)| {
+                setup_function(&module, roots, setup)
+                    .map(|arguments| Setup {
+                        function: setup.clone(),
+                        arguments,
+                        dispatch: *dispatch,
+                    })
+                    .map_err(|error| {
+                        sources.attribute_error(
+                            name,
+                            *span,
+                            format!("invalid @{SETUP}({setup}): {error:#}"),
+                        )
+                    })
             })
             .collect::<Result<_>>()?;
         cases.push(Case {
             name: name.into(),
-            argument,
+            arguments,
+            dispatch: declared.dispatch.unwrap_or([1; 3]),
             expected,
             overrides,
             buffers,
@@ -1643,7 +1723,7 @@ fn plan_module(
         return Ok(Vec::new());
     }
     ensure!(
-        !options.workgroups.is_empty() || cases.iter().all(|c| !c.argument.is_workgroup()),
+        !options.workgroups.is_empty() || cases.iter().all(|c| c.arguments.is_empty()),
         "workgroup tests require at least one configuration"
     );
     // Build and validate a single shader shared by this module's tests and
@@ -1666,7 +1746,7 @@ fn plan_module(
         let selected: Vec<_> = cases
             .iter()
             .zip(&harness.tests)
-            .filter(|(c, _)| c.argument.is_workgroup() == takes_lane)
+            .filter(|(c, _)| c.arguments.is_empty() != takes_lane)
             .collect();
         if selected.is_empty() {
             continue;
@@ -1705,18 +1785,34 @@ fn plan_module(
                 specialize(&module, &info, &entry.entry_point, &values, &case.assigned)
                     .map_err(specializing)?;
             let mut setup = Vec::new();
-            for ((function, _), step_entry_point) in case.setup.iter().zip(&entry.setup) {
+            for (step, step_entry_point) in case.setup.iter().zip(&entry.setup) {
+                let function = &step.function;
                 let (step_bindings, bytes) =
                     specialize(&module, &info, step_entry_point, &values, &case.assigned).map_err(
                         |error| specializing(error.context(format!("setup function `{function}`"))),
                     )?;
                 workgroup_storage_bytes = workgroup_storage_bytes.max(bytes);
                 setup.push(Step {
+                    dispatch: step.dispatch,
                     entry_point: step_entry_point.clone(),
                     bindings: step_bindings,
                 });
             }
+            // The generated shader indexes individual result words with u32.
+            let result_words = case
+                .dispatch
+                .into_iter()
+                .chain([config.workgroup_size, case.expected.components.len() as u32])
+                .try_fold(1u32, u32::checked_mul)
+                .ok_or_else(|| {
+                    test_error(format!(
+                        "{} [{}]: dispatch results exceed u32 indexing",
+                        case.name, config.name
+                    ))
+                })?;
             tests.push(PlannedTest {
+                dispatch: case.dispatch,
+                result_words,
                 id: TestId {
                     module: module_name.into(),
                     function: case.name.clone(),
@@ -1829,26 +1925,65 @@ fn prefix(linked: &str) -> String {
     prefix
 }
 
-// Returns the entry-point parameters that receive the lane, the argument to
-// pass to a function taking `argument`, and an expression for the lane index.
-// `p` is the harness's name prefix.
-fn lane_parameters(argument: &Argument, p: &str) -> (String, String, String) {
-    match argument {
-        Argument::Context { ty, lane } => (
-            format!("{p}ctx: {ty}"),
-            format!("{p}ctx"),
-            format!("{p}ctx.{lane}"),
-        ),
-        kind => (
-            format!("@builtin(local_invocation_index) {p}lane: u32"),
-            if matches!(kind, Argument::Lane) {
-                format!("{p}lane")
-            } else {
-                String::new()
-            },
-            format!("{p}lane"),
-        ),
+// Bind each input once, including implicit inputs used only for result indexing.
+// Within each workgroup, consecutive lanes occupy consecutive result records.
+fn entry_parameters(
+    inputs: &[Argument],
+    p: &str,
+    results: Option<([u32; 3], &str)>,
+) -> (String, String, String) {
+    let mut params = Vec::new();
+    let mut args = Vec::new();
+    let mut lane = None;
+    let mut group = None;
+    for input in inputs {
+        let name = match input {
+            Argument::Context {
+                ty,
+                lane: index,
+                group: id,
+            } => {
+                let name = format!("{p}ctx");
+                params.push(format!("{name}: {ty}"));
+                lane = Some(format!("{name}.{index}"));
+                if let Some(id) = id {
+                    group = Some(format!("{name}.{id}"));
+                }
+                name
+            }
+            Argument::Lane => {
+                let name = format!("{p}lane");
+                params.push(format!("@builtin(local_invocation_index) {name}: u32"));
+                lane = Some(name.clone());
+                name
+            }
+            Argument::Builtin(builtin) => {
+                let name = format!("{p}{builtin}");
+                params.push(format!("@builtin({builtin}) {name}: vec3u"));
+                if *builtin == "workgroup_id" {
+                    group = Some(name.clone());
+                }
+                name
+            }
+        };
+        args.push(name);
     }
+    let Some((dispatch, size)) = results else {
+        return (params.join(", "), args.join(", "), String::new());
+    };
+    let mut index = lane.unwrap_or_else(|| {
+        params.push(format!("@builtin(local_invocation_index) {p}lane: u32"));
+        format!("{p}lane")
+    });
+    if dispatch != [1; 3] {
+        let id = group.unwrap_or_else(|| {
+            params.push(format!("@builtin(workgroup_id) {p}group: vec3u"));
+            format!("{p}group")
+        });
+        let [x, y, _] = dispatch;
+        index = format!("(({id}.x + {x}u * ({id}.y + {y}u * {id}.z)) * {size} + {index})");
+    }
+    (params.join(", "), args.join(", "), index)
 }
 
 // Generated WGSL entry points for running tests and recording their results.
@@ -1892,22 +2027,24 @@ fn harness(cases: &[Case], linked: &str) -> Harness {
             range: source.len()..source.len(),
         };
         // Each setup step uses the same number of GPU lanes as its test:
-        // the configured workgroup size, or one for a single-invocation test.
-        let size = if case.argument.is_workgroup() {
-            lanes.as_str()
-        } else {
+        // the configured workgroup size, or one for a test without arguments.
+        let size = if case.arguments.is_empty() {
             "1"
+        } else {
+            lanes.as_str()
         };
         // Each setup function runs as its own dispatch before the test.
-        for ((function, argument), step_entry_point) in case.setup.iter().zip(&entry.setup) {
-            let (parameters, argument, _) = lane_parameters(argument, &p);
+        for (step, step_entry_point) in case.setup.iter().zip(&entry.setup) {
+            let function = &step.function;
+            let (parameters, argument, _) = entry_parameters(&step.arguments, &p, None);
             writeln!(
                 source,
                 "@compute @workgroup_size({size}) fn {step_entry_point}({parameters}) {{\n{function}({argument});\n}}",
             )
             .unwrap();
         }
-        let (parameters, argument, lane) = lane_parameters(&case.argument, &p);
+        let (parameters, argument, invocation) =
+            entry_parameters(&case.arguments, &p, Some((case.dispatch, size)));
         writeln!(
             source,
             "@compute @workgroup_size({size}) fn {}({parameters}) {{\nlet {p}result = {}({argument});",
@@ -1927,7 +2064,7 @@ fn harness(cases: &[Case], linked: &str) -> Harness {
             };
             writeln!(
                 source,
-                "{p}results[{lane} * {}u + {i}u] = {encoded};",
+                "{p}results[{invocation} * {}u + {i}u] = {encoded};",
                 case.expected.components.len()
             )
             .unwrap();

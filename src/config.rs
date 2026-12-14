@@ -117,7 +117,7 @@
 //!
 //! # Workgroup sizes
 //!
-//! Tests taking a lane index or builtin struct run at each configured size.
+//! Tests with arguments run at each configured size.
 //! These are the defaults:
 //!
 //! ```toml
@@ -135,7 +135,7 @@
 //!   limits are checked before GPU execution.
 //! - All sizes must be positive and unique across both lists.
 //!
-//! Tests with no arguments run once per mode, with a single lane.
+//! Tests with no arguments run once per mode, with one lane per workgroup.
 //!
 //! ## Keep shader constants in sync
 //!

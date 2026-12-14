@@ -1868,3 +1868,181 @@ fn compiling_shaders_needs_modules_and_valid_modes() {
     // containing an error, rather than rejecting the whole request.
     assert!(!invalid(vec!["package::a"], &default));
 }
+
+const GRID: &str = r#"
+    struct Context { @builtin(local_invocation_index) lane: u32 }
+    @group(1) @binding(0) var<storage, read_write> sums: array<atomic<u32>>;
+    fn accumulate(ctx: Context, @builtin(workgroup_id) id: vec3u,
+                  @builtin(num_workgroups) grid: vec3u) {
+        let i = id.x + grid.x * (id.y + grid.y * id.z);
+        atomicAdd(&sums[i], (ctx.lane + 1u) * (i + grid.z));
+    }
+    fn sum_pairs(@builtin(global_invocation_id) id: vec3u) {
+        if id.x == 0u {
+            let i = id.y * 2u;
+            atomicStore(&sums[i], atomicLoad(&sums[i]) + atomicLoad(&sums[i + 1u]));
+        }
+    }
+    @buffer(sums, 12u, 0u)
+    @setup(accumulate, 2u, 3u, 2u)
+    @setup(sum_pairs, 1, 6, 1)
+    @dispatch(3, 2, 1)
+    @expects(0u)
+    fn test_pairs(@builtin(workgroup_id) id: vec3u, lane: u32) -> u32 {
+        let pair = id.x + 3u * id.y;
+        return atomicLoad(&sums[pair * 2u]) - 6u * (5u + 4u * pair);
+    }
+"#;
+
+#[test]
+fn dispatch_plan_and_export_keep_each_grid() {
+    let options = CompileOptions {
+        workgroups: vec![Configuration::new("three", 3)],
+        ..Default::default()
+    };
+    let plan = compile_with(GRID, &options).unwrap();
+    let test = &plan.tests()[0];
+    assert_eq!(test.dispatch(), [3, 2, 1]);
+    assert_eq!(
+        test.setup_dispatches().collect::<Vec<_>>(),
+        [[2, 3, 2], [1, 6, 1]]
+    );
+    let dir = tempfile::tempdir().unwrap();
+    niffer::write_wgsl(dir.path(), &[(Mode::new("plain"), plan)]).unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("plain/package/tests.tests.json")).unwrap(),
+    )
+    .unwrap();
+    let test = &manifest["tests"][0];
+    assert_eq!(test["dispatch"], serde_json::json!([3, 2, 1]));
+    assert_eq!(test["setup"][0]["dispatch"], serde_json::json!([2, 3, 2]));
+    assert_eq!(test["setup"][1]["dispatch"], serde_json::json!([1, 6, 1]));
+}
+
+#[test]
+fn gpu_dispatch_steps_share_storage_and_report_local_coordinates() {
+    let source = format!(
+        r#"{GRID}
+        struct Input {{
+            @builtin(workgroup_id) group: vec3u,
+            @builtin(local_invocation_index) index: u32,
+        }}
+        @dispatch(2, 3, 2) @expects(vec2u(7u, 0u))
+        fn test_position(input: Input, @builtin(local_invocation_id) local: vec3u) -> vec2u {{
+            let bad = all(input.group == vec3u(1, 1, 1)) && local.x == 2u;
+            return vec2u(7u, select(0u, 99u, bad));
+        }}
+        @dispatch(2, 1, 2) @expects(5u)
+        fn test_implicit() -> u32 {{ return 5u; }}
+        @dispatch(2, 1, 2) @expects(9u)
+        fn test_global(@builtin(global_invocation_id) id: vec3u) -> u32 {{
+            return id.x + 10u * id.z;
+        }}
+    "#
+    );
+    let plan = compile_with(
+        &source,
+        &CompileOptions {
+            workgroups: vec![Configuration::new("three", 3)],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let report = niffer::Runner::new().unwrap().run(&plan);
+    let find = |name| {
+        report
+            .outcomes
+            .iter()
+            .find(|o| o.id.function == name)
+            .unwrap()
+    };
+    let pairs = find("test_pairs");
+    assert!(pairs.passed(), "{pairs:?}");
+    assert_eq!(pairs.actual().unwrap().len(), 18);
+    let implicit = find("test_implicit");
+    assert!(implicit.passed(), "{implicit:?}");
+    assert_eq!(implicit.actual().unwrap().len(), 4);
+    let pos = find("test_position");
+    assert_eq!(pos.actual().unwrap().len(), 36);
+    assert_eq!(
+        pos.actual().unwrap()[29].components,
+        [S::U32(7), S::U32(99)]
+    );
+    assert_eq!(pos.failures().len(), 1);
+    let failure = &pos.failures()[0];
+    assert_eq!(failure.workgroup, [1, 1, 1]);
+    assert_eq!(failure.lane, 2);
+    assert_eq!(failure.index, 1);
+    let global = find("test_global");
+    let values: Vec<_> = global
+        .actual()
+        .unwrap()
+        .iter()
+        .map(|v| v.components[0])
+        .collect();
+    assert_eq!(
+        values,
+        [0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15].map(S::U32)
+    );
+    let mut text = Vec::new();
+    niffer::write_test_report(&mut text, &report, false).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(
+        text.contains("workgroup [1, 1, 1], lane 2 Vector(1)"),
+        "{text}"
+    );
+    assert!(text.contains("in 12 of 12 invocations"), "{text}");
+}
+
+#[test]
+fn dispatch_rejects_bad_counts_and_signatures() {
+    for (attribute, message) in [
+        ("@dispatch(1, 1)", "three workgroup counts"),
+        (
+            "@dispatch(1, 1, 1) @dispatch(2, 1, 1)",
+            "duplicate @dispatch",
+        ),
+        ("@dispatch(1, 0, 2)", "must be positive"),
+        ("@setup(seed, 2, 1, 0)", "must be positive"),
+        ("@setup(seed, 2)", "three workgroup counts"),
+        ("@dispatch(1 + 2, 1, 1)", "u32 literals"),
+        ("@setup(seed, 1, -1, 1)", "u32 literals"),
+        ("@dispatch(65536, 65536, 1)", "exceed u32 indexing"),
+    ] {
+        let source = format!(
+            "fn seed() {{}}\n{attribute}\n@expects(0u) fn test_x() -> u32 {{ return 0u; }}"
+        );
+        let error = module_error(compile(&source).unwrap_err());
+        assert!(error.diagnostic.contains(message), "{}", error.diagnostic);
+    }
+    for args in [
+        "@builtin(workgroup_id) group: u32",
+        "@builtin(workgroup_id) a: vec3u, @builtin(workgroup_id) b: vec3u",
+        "lane: u32, @builtin(local_invocation_index) duplicate: u32",
+        "a: u32, b: u32",
+        "@builtin(position) pos: vec4f",
+    ] {
+        let source = format!("@expects(7u) fn test_x({args}) -> u32 {{ return 7u; }}");
+        assert!(compile(&source).is_err(), "accepted {args}");
+    }
+}
+
+#[test]
+fn unused_setup_builtin_is_valid_when_its_test_is_disabled() {
+    let source = "
+        fn seed(@builtin(workgroup_id) group: vec3u) {}
+        @if(extra) @setup(seed, 3, 1, 1)
+        @expects(1u) fn test_extra() -> u32 { return 1u; }
+        @expects(2u) fn test_always() -> u32 { return 2u; }
+    ";
+    let plan = compile_with(
+        source,
+        &CompileOptions {
+            modes: vec![mode("plain", &[("extra", false)])],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(plan.tests().len(), 1);
+    assert_eq!(plan.tests()[0].id().function, "test_always");
+}

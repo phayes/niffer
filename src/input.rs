@@ -220,7 +220,7 @@ pub struct CompileOptions {
     pub modes: Vec<Mode>,
     /// Configuration for tests with no arguments. Its workgroup size must be 1.
     pub invocation: Configuration,
-    /// Configurations for tests taking a lane index or a struct of GPU builtins.
+    /// Configurations for tests taking a lane index, a builtin struct or builtin arguments.
     /// Provide at least one configuration when these tests are present.
     pub workgroups: Vec<Configuration>,
 }

@@ -42,11 +42,14 @@ pub struct ExportError {
 ///   runs at which size, and whether a size the GPU can't run is an error
 ///   (`true`) or a skip (`false`).
 /// - `entry_point`: the compute entry point that runs the test.
+/// - `dispatch`: workgroup counts in X, Y, Z order for this entry point.
 /// - `lanes_override`: the `override` to set to `workgroup_size`, or `null` for
-///   a test that runs on one invocation.
+///   a test that runs one invocation per workgroup.
 /// - `constants`: other override values, by name or numeric `@id`.
 /// - `results`: the `@group(0) @binding(0)` buffer the test writes, with
-///   `words_per_lane` 32-bit words per invocation, lane after lane.
+///   `words_per_lane` 32-bit words per invocation. Allow `workgroup_size`
+///   invocations per group, ordered by local lane within each workgroup.
+///   Workgroups are ordered with X varying fastest, then Y, then Z.
 /// - `expected`: what each lane must write, one `{ "type", "value" }` per word.
 ///   A `bool` is written as `1` or `0`, an `i32` or `f32` as its bits. Compare
 ///   `f32` values numerically: positive and negative zero are equal, and NaN
@@ -57,7 +60,7 @@ pub struct ExportError {
 ///   the index in `buffers` of the allocation bound there. Views of one
 ///   allocation share its index.
 /// - `setup`: the setup entry points, in the order to dispatch them before the
-///   test, each with its own `bindings`. Every dispatch uses the test's
+///   test, each with its own `dispatch` and `bindings`. Every dispatch uses the test's
 ///   workgroup size and the same allocations, so a later step sees what an
 ///   earlier one wrote.
 ///
@@ -121,6 +124,7 @@ struct TestManifest<'a> {
     workgroup_size: u32,
     required: bool,
     entry_point: &'a str,
+    dispatch: [u32; 3],
     lanes_override: Option<&'a str>,
     constants: BTreeMap<&'a str, f64>,
     results: ResultsManifest,
@@ -160,6 +164,7 @@ struct BindingManifest {
 #[derive(Serialize)]
 struct StepManifest<'a> {
     entry_point: &'a str,
+    dispatch: [u32; 3],
     bindings: Vec<BindingManifest>,
 }
 
@@ -181,6 +186,7 @@ impl<'a> TestManifest<'a> {
             workgroup_size: test.workgroup_size,
             required: test.required,
             entry_point: &test.entry_point,
+            dispatch: test.dispatch,
             lanes_override: test.lanes_key.as_deref(),
             constants: test
                 .constants
@@ -207,6 +213,7 @@ impl<'a> TestManifest<'a> {
                 .iter()
                 .map(|step| StepManifest {
                     entry_point: &step.entry_point,
+                    dispatch: step.dispatch,
                     bindings: bindings(&step.bindings),
                 })
                 .collect(),
