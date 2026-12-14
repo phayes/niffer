@@ -540,3 +540,59 @@ fn check_rejects_size_overrides_that_match_nothing() {
     );
     assert!(text.contains("has no value"), "{text}");
 }
+
+#[test]
+fn fixtures_are_resolved_relative_to_the_project_and_embedded_in_exports() {
+    let project = fixture();
+    let dir = project.path();
+    edit(
+        dir,
+        "niffer.toml",
+        "[library]",
+        "[fixtures]\nscan = \"counts.json\"\n[library]",
+    );
+    fs::write(dir.join("counts.json"), r#"{"counts":[3,0,2,4294967295]}"#).unwrap();
+    fs::write(
+        dir.join("shaders/data.test.wesl"),
+        r#"
+        @group(1) @binding(0) var<storage, read> counts: array<vec2u>;
+        @group(1) @binding(1) var<storage, read> extra: array<u32>;
+        @buffer(counts, fixture(scan.counts))
+        @buffer(extra, array(7, 0xffu))
+        @expects(8u) fn test_sum() -> u32 { return counts[1].x + counts[1].y + extra[0]; }
+    "#,
+    )
+    .unwrap();
+    let out = dir.join("out");
+    let output = niffer(
+        &dir.join("shaders/math"),
+        &["export-wgsl", out.to_str().unwrap()],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let manifest: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(out.join("plain/package/data.tests.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        manifest["tests"][0]["buffers"],
+        serde_json::json!([
+            { "words": 4, "data": [3, 0, 2, 4294967295u32] },
+            { "words": 2, "data": [7, 255] }
+        ])
+    );
+    for bad in [
+        r#"{"counts":[]}"#,
+        r#"{"counts":[-1]}"#,
+        r#"{"counts":[4294967296]}"#,
+        r#"{"counts":[1.5]}"#,
+    ] {
+        fs::write(dir.join("counts.json"), bad).unwrap();
+        let output = niffer(dir, &["check"]);
+        assert!(!output.status.success(), "{bad}");
+        assert!(
+            stderr(&output).contains("counts.json"),
+            "{}",
+            stderr(&output)
+        );
+    }
+}

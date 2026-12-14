@@ -216,13 +216,18 @@
 //! ## Storage buffers and setup steps
 //!
 //! Use storage buffers to test functions that read or modify data across
-//! dispatches. Declare `array<u32>` or `array<atomic<u32>>` variables in
+//! dispatches. Declare runtime-sized arrays of `u32`, `atomic<u32>`, `vec2u` or `vec4u` in
 //! `@group(1)`, each with a distinct binding number, then add these attributes
 //! to the test:
 //!
 //! - **`@buffer(NAME, words, fill)`** allocates a fresh buffer for every run.
 //!   `words` is a positive count of 32-bit words; each word starts at `fill`.
 //!   Both values must be `u32` literals.
+//! - **`@buffer(NAME, array(3u, 0u, 2u, 4u))`** uses a nonempty list of literal
+//!   words. The buffer size is the number of words supplied.
+//! - **`@buffer(NAME, fixture(scan.counts))`** uses the words from
+//!   `scan.counts` in [`Suite::fixtures`] or [`CompileOptions::fixtures`].
+//!   The CLI loads these from the [project configuration](config).
 //! - **`@buffer_view(VIEW, NAME)`** binds `VIEW` to the buffer allocated for
 //!   `NAME`. Use this to read atomic storage through a read-only binding.
 //! - **`@setup(FUNCTION)`** runs a separate dispatch before the test, sharing
@@ -260,7 +265,8 @@
 //! - Use separate setup and test dispatches to access the same buffer through
 //!   read-write and read-only bindings.
 //! - Size buffers for every configured workgroup size. The word count is fixed
-//!   across all lane counts.
+//!   across all lane counts. Each binding and view must contain a whole
+//!   number of elements. A `vec2u` takes two words and a `vec4u` takes four.
 //!
 //! Invalid declarations fail during compilation. GPU limit checks include
 //! each buffer and the largest workgroup memory requirement across all steps.
@@ -412,7 +418,9 @@ pub use discover::{ScanError, TestFiles};
 pub use export::{ExportError, write_module_wgsl, write_wgsl};
 pub use filter::Filter;
 pub use gpu::{DeviceError, LimitError, Runner};
-pub use input::{CompileOptions, Configuration, Mode, OverrideRef, OverrideRefError, TestInput};
+pub use input::{
+    CompileOptions, Configuration, Fixtures, Mode, OverrideRef, OverrideRefError, TestInput,
+};
 pub use plan::{PlannedTest, TestId, TestPlan};
 pub use report::{
     Component, Failure, ScalarValue, SkipReason, Status, TestOutcome, TestReport, Value, ValueShape,

@@ -69,6 +69,18 @@
 //! Cargo runs only when a `[packages]` entry uses `cargo`. Set the `CARGO`
 //! environment variable to the executable path to use a particular Cargo.
 //!
+//! # Buffer fixtures
+//!
+//! Supply a JSON object of nonempty arrays of unsigned 32-bit words,
+//! such as `{"counts":[3,0,2,4]}`. Reference a field in WESL with
+//! `@buffer(values, fixture(scan.counts))`. The project loads each file
+//! into [`Suite::fixtures`] before compiling the tests.
+//!
+//! ```toml
+//! [fixtures]
+//! scan = "tests/scan.json"
+//! ```
+//!
 //! # Test discovery
 //!
 //! Override the search directories or file suffix in `niffer.toml`:
@@ -456,6 +468,21 @@ impl Project {
 
         // Replace only the suite settings explicitly supplied by the project.
         let mut suite = Suite::default();
+        for (name, path) in config.fixtures {
+            let fields = parse_file(&dir.join(path), |text| {
+                let data: BTreeMap<String, Vec<u32>> =
+                    serde_json::from_str(text).map_err(|e| e.to_string())?;
+                data.into_iter()
+                    .map(|(key, words)| {
+                        if words.is_empty() {
+                            return Err(format!("fixture `{name}.{key}` needs at least one word"));
+                        }
+                        Ok((key, words.into()))
+                    })
+                    .collect()
+            })?;
+            suite.fixtures.insert(name, fields);
+        }
         if let Some(sizes) = config.workgroups.sizes {
             suite.sizes = sizes;
         }
@@ -726,6 +753,7 @@ struct ConfigFile {
     tests: TestsSection,
     compile: CompileSection,
     packages: BTreeMap<String, PackageEntry>,
+    fixtures: BTreeMap<String, PathBuf>,
     workgroups: WorkgroupsSection,
     modes: Vec<ModeSection>,
 }

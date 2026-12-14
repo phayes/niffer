@@ -826,7 +826,7 @@ fn invalid_storage_buffers_and_setup_fail_with_their_reason() {
         ),
         (
             format!("{atomic} @buffer(b, 1u) @expects(0u) fn test_x() -> u32 {{ return 0u; }}"),
-            "expected three arguments",
+            "expected array(...) or fixture(set.field)",
         ),
         (
             format!("{atomic} @group(1) @binding(1) var<storage, read> v: array<u32>; @buffer_view(v, b) @expects(0u) fn test_x() -> u32 {{ return v[0]; }}"),
@@ -1660,7 +1660,7 @@ fn wrong_arity_buffer_reports_the_attribute_position() {
     let (_dir, error) = file_error(&[(
         "probe.test.wesl",
         "@group(1) @binding(0) var<storage, read_write> t: array<u32>;\n\
-         @expects(0u)\n    @buffer(t, 4u)\nfn test_x() -> u32 { return t[0]; }\n",
+         @expects(0u)\n    @buffer(t)\nfn test_x() -> u32 { return t[0]; }\n",
     )]);
     let location = error.location.expect("location");
     assert_eq!(file_name(&location), "probe.test.wesl");
@@ -1675,7 +1675,9 @@ fn wrong_arity_buffer_reports_the_attribute_position() {
     let position = format!("{}:3:5", location.file.as_deref().unwrap());
     assert!(
         error.diagnostic.contains(&position)
-            && error.diagnostic.contains("expected three arguments"),
+            && error
+                .diagnostic
+                .contains("expected (variable, words, fill) or (variable, initializer)"),
         "{}",
         error.diagnostic
     );
@@ -2045,4 +2047,68 @@ fn unused_setup_builtin_is_valid_when_its_test_is_disabled() {
     .unwrap();
     assert_eq!(plan.tests().len(), 1);
     assert_eq!(plan.tests()[0].id().function, "test_always");
+}
+
+#[test]
+fn inline_and_fixture_buffers_preserve_word_order_across_vector_views() {
+    let source = r#"
+        @group(1) @binding(0) var<storage, read_write> pairs: array<vec2u>;
+        @group(1) @binding(1) var<storage, read> quads: array<vec4u>;
+        @group(1) @binding(2) var<storage, read> bias: array<vec2u>;
+        fn add() {
+            pairs[1] += bias[0];
+        }
+        @buffer(pairs, fixture(scan.counts))
+        @buffer_view(quads, pairs)
+        @buffer(bias, array(7, 0x100u))
+        @setup(add)
+        @expects(vec4u(1u, 0x12345678u, 6u, 259u))
+        fn test_add() -> vec4u { return quads[0]; }
+
+        @buffer(pairs, fixture(scan.counts))
+        @expects(vec2u(0xffffffffu, 3u))
+        fn test_fresh() -> vec2u { return pairs[1]; }
+    "#;
+    let mut options = CompileOptions::default();
+    options
+        .fixtures
+        .entry("scan".into())
+        .or_default()
+        .insert("counts".into(), [1, 0x12345678, u32::MAX, 3].into());
+    let plan = compile_with(source, &options).unwrap();
+    let add = plan
+        .tests()
+        .iter()
+        .find(|t| t.id().function == "test_add")
+        .unwrap();
+    assert_eq!(add.storage_buffer_bytes(), [16, 8]);
+    let report = niffer::Runner::new().unwrap().run(&plan);
+    assert_eq!(report.passed(), 2, "{report:#?}");
+}
+
+#[test]
+fn buffer_initializers_and_views_are_checked_before_gpu_execution() {
+    for (attributes, reason) in [
+        ("@buffer(b, array())", "at least one word"),
+        ("@buffer(b, array(1, -2))", "literal"),
+        ("@buffer(b, array(1, 4294967296))", "does not fit"),
+        (
+            "@buffer(b, fixture(missing.data))",
+            "unknown fixture `missing.data`",
+        ),
+        ("@buffer(b, fixture(data))", "expected fixture(set.field)"),
+        ("@buffer(b, array(1, 2, 3))", "multiple of 2"),
+        ("@buffer(b, 3u, 5u)", "multiple of 2"),
+        ("@buffer(b, 2u, 5u) @buffer_view(v, b)", "multiple of 4"),
+    ] {
+        let source = format!(
+            "
+            @group(1) @binding(0) var<storage, read_write> b: array<vec2u>;
+            @group(1) @binding(1) var<storage, read> v: array<vec4u>;
+            {attributes}
+            @expects(0u) fn test_bad() -> u32 {{ return b[0].x; }}"
+        );
+        let error = compile(&source).unwrap_err().to_string();
+        assert!(error.contains(reason), "{attributes}: {error}");
+    }
 }

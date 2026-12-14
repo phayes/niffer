@@ -1,7 +1,7 @@
 use crate::{
     CompileOptions, CompiledSuite, Configuration, Mode, OverrideRef, PlannedTest, ScalarValue,
     TestId, TestInput, TestPlan, Value, ValueShape, expectation,
-    plan::{Step, TestBuffer},
+    plan::{BufferInit, Step, TestBuffer},
 };
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
@@ -924,9 +924,8 @@ pub(super) const TEST_GROUP: u32 = 1;
 // Each list preserves source order and records attribute positions for errors.
 #[derive(Default)]
 struct Resources {
-    // Each `@buffer`: variable name, size in 32-bit words, initial value
-    // for each word, and attribute position in the original source.
-    buffers: Vec<(String, u32, u32, Span)>,
+    // Each allocation, its variable name and the attribute's source span.
+    buffers: Vec<(String, TestBuffer, Span)>,
     // Each `@buffer_view`: view variable name, the `@buffer` variable whose
     // memory it shares, and attribute position in the original source.
     views: Vec<(String, String, Span)>,
@@ -939,16 +938,31 @@ impl Resources {
     // Records a buffer or dispatch attribute and its source
     // position. Returns an error for invalid arguments; ignores other names.
     // Referenced variables and functions are checked later.
-    fn record(&mut self, attribute: &str, arguments: &[ExpressionNode], span: Span) -> Result<()> {
+    fn record(
+        &mut self,
+        attribute: &str,
+        arguments: &[ExpressionNode],
+        span: Span,
+        fixtures: &crate::Fixtures,
+    ) -> Result<()> {
         match (attribute, arguments) {
             (BUFFER, [variable, words, fill]) => self.buffers.push((
                 identifier(variable, "a storage variable")?,
-                u32_literal(words).context("the word count must be a u32 literal")?,
-                u32_literal(fill).context("the fill value must be a u32 literal")?,
+                TestBuffer {
+                    words: u32_literal(words).context("the word count must be a u32 literal")?,
+                    init: BufferInit::Fill(
+                        u32_literal(fill).context("the fill value must be a u32 literal")?,
+                    ),
+                },
+                span,
+            )),
+            (BUFFER, [variable, initializer]) => self.buffers.push((
+                identifier(variable, "a storage variable")?,
+                buffer_data(initializer, fixtures)?,
                 span,
             )),
             (BUFFER, _) => {
-                bail!("expected three arguments: a storage variable, a word count and a fill value")
+                bail!("expected (variable, words, fill) or (variable, initializer)")
             }
             (BUFFER_VIEW, [view, variable]) => self.views.push((
                 identifier(view, "a storage variable")?,
@@ -978,6 +992,45 @@ impl Resources {
         }
         Ok(())
     }
+}
+
+// Resolve the words once, before expanding the test into workgroup sizes.
+fn buffer_data(expr: &ExpressionNode, fixtures: &crate::Fixtures) -> Result<TestBuffer> {
+    let WExpression::FunctionCall(call) = expr.node() else {
+        bail!("expected array(...) or fixture(set.field)");
+    };
+    ensure!(
+        call.ty.path.is_none() && call.ty.template_args.is_none(),
+        "expected array(...) or fixture(set.field)"
+    );
+    let data: Arc<[u32]> = match call.ty.ident.to_string().as_str() {
+        "array" => call
+            .arguments
+            .iter()
+            .map(u32_literal)
+            .collect::<Result<Vec<_>>>()?
+            .into(),
+        "fixture" => {
+            let [arg] = call.arguments.as_slice() else {
+                bail!("expected fixture(set.field)");
+            };
+            let WExpression::NamedComponent(field) = arg.node() else {
+                bail!("expected fixture(set.field)");
+            };
+            let set = identifier(&field.base, "a fixture name")?;
+            let key = field.component.to_string();
+            fixtures
+                .get(&set)
+                .and_then(|fields| fields.get(&key))
+                .with_context(|| format!("unknown fixture `{set}.{key}`"))?
+                .clone()
+        }
+        _ => bail!("expected array(...) or fixture(set.field)"),
+    };
+    Ok(TestBuffer {
+        words: u32::try_from(data.len()).context("buffer exceeds u32 word count")?,
+        init: BufferInit::Data(data),
+    })
 }
 
 // Empty grids would silently skip the test or one of its setup steps.
@@ -1019,11 +1072,15 @@ fn u32_literal(argument: &ExpressionNode) -> Result<u32> {
     }
 }
 
-// Whether `variable` is a storage buffer holding a runtime-sized array of
-// `u32` or `atomic<u32>`, the only kind of test buffer the harness creates.
-fn is_word_buffer(module: &naga::Module, variable: &naga::GlobalVariable) -> bool {
+// A binding's element width matters even for views of a scalar allocation.
+struct StorageBinding {
+    binding: u32,
+    words_per_element: u32,
+}
+
+fn element_words(module: &naga::Module, variable: &naga::GlobalVariable) -> Option<u32> {
     if !matches!(variable.space, naga::AddressSpace::Storage { .. }) {
-        return false;
+        return None;
     }
     let naga::TypeInner::Array {
         base,
@@ -1031,12 +1088,22 @@ fn is_word_buffer(module: &naga::Module, variable: &naga::GlobalVariable) -> boo
         ..
     } = module.types[variable.ty].inner
     else {
-        return false;
+        return None;
     };
-    matches!(
-        module.types[base].inner,
-        naga::TypeInner::Scalar(naga::Scalar::U32) | naga::TypeInner::Atomic(naga::Scalar::U32)
-    )
+    match module.types[base].inner {
+        naga::TypeInner::Scalar(naga::Scalar::U32) | naga::TypeInner::Atomic(naga::Scalar::U32) => {
+            Some(1)
+        }
+        naga::TypeInner::Vector {
+            size: naga::VectorSize::Bi,
+            scalar: naga::Scalar::U32,
+        } => Some(2),
+        naga::TypeInner::Vector {
+            size: naga::VectorSize::Quad,
+            scalar: naga::Scalar::U32,
+        } => Some(4),
+        _ => None,
+    }
 }
 
 // One `@pipeline_override(target, value)` attribute, before its target is
@@ -1296,45 +1363,52 @@ fn arguments(module: &naga::Module, function: &naga::Function) -> Result<Vec<Arg
 }
 
 // Plans a test's buffers and assigns them to shader storage variables.
-// Returns buffer sizes and fill values, plus a map from binding numbers to
+// Returns buffer sizes and initializers, plus a map from binding numbers to
 // buffer indices. `storage` supplies each eligible variable's binding number.
 // Rejects unknown variables, empty buffers, repeated assignments, and views
 // without a matching `@buffer`. Calls `fail` with the offending attribute's
 // source span and an explanation. Does not allocate GPU memory.
 fn assign_buffers(
     declared: &Resources,
-    storage: &BTreeMap<String, u32>,
+    storage: &BTreeMap<String, StorageBinding>,
     fail: impl Fn(Span, String) -> anyhow::Error,
 ) -> Result<(Vec<TestBuffer>, BTreeMap<u32, usize>)> {
-    let binding_of = |variable: &str, span: Span| {
-        storage.get(variable).copied().ok_or_else(|| {
+    let binding_of = |variable: &str, words: u32, span: Span| {
+        let entry = storage.get(variable).ok_or_else(|| {
             fail(
                 span,
                 format!("`{variable}` is not a @group({TEST_GROUP}) storage variable"),
             )
-        })
+        })?;
+        if !words.is_multiple_of(entry.words_per_element) {
+            return Err(fail(
+                span,
+                format!(
+                    "`{variable}` needs a multiple of {} words, got {words}",
+                    entry.words_per_element
+                ),
+            ));
+        }
+        Ok(entry.binding)
     };
 
     // Plan a separate buffer for each `@buffer` variable.
     let mut buffers = Vec::new();
     let mut assigned = BTreeMap::new();
-    for (variable, words, fill, span) in &declared.buffers {
-        if *words == 0 {
+    for (variable, buffer, span) in &declared.buffers {
+        if buffer.words == 0 {
             return Err(fail(
                 *span,
                 format!("@{BUFFER}({variable}) needs at least one word"),
             ));
         }
         if assigned
-            .insert(binding_of(variable, *span)?, buffers.len())
+            .insert(binding_of(variable, buffer.words, *span)?, buffers.len())
             .is_some()
         {
             return Err(fail(*span, format!("`{variable}` is given a buffer twice")));
         }
-        buffers.push(TestBuffer {
-            words: *words,
-            fill: *fill,
-        });
+        buffers.push(buffer.clone());
     }
 
     // A `@buffer_view` shares its named `@buffer`'s memory.
@@ -1351,7 +1425,10 @@ fn assign_buffers(
                     ),
                 )
             })?;
-        if assigned.insert(binding_of(view, *span)?, source).is_some() {
+        if assigned
+            .insert(binding_of(view, buffers[source].words, *span)?, source)
+            .is_some()
+        {
             return Err(fail(*span, format!("`{view}` is given a buffer twice")));
         }
     }
@@ -1517,7 +1594,7 @@ fn annotate(linked_module: &mut Linked, options: &CompileOptions) -> Result<Anno
                         resources
                             .entry(name.clone())
                             .or_default()
-                            .record(attribute, args, span)
+                            .record(attribute, args, span, &options.fixtures)
                             .map_err(|error| {
                                 sources.attribute_error(
                                     &name,
@@ -1611,7 +1688,7 @@ fn plan_module(
     // Find the test storage variables. Group 0 belongs to the harness's
     // results, and each variable needs its own binding. Use `@buffer_view`
     // to express two views of one buffer.
-    let mut storage: BTreeMap<String, u32> = BTreeMap::new();
+    let mut storage = BTreeMap::new();
     let mut bindings = BTreeSet::new();
     for (_, variable) in module.global_variables.iter() {
         let Some(binding) = &variable.binding else {
@@ -1623,16 +1700,21 @@ fn plan_module(
             "`{name}`: test storage variables must use @group({TEST_GROUP}); group {} belongs to the test harness",
             binding.group
         );
-        ensure!(
-            is_word_buffer(&module, variable),
-            "`{name}`: test bindings must be storage buffers of `array<u32>` or `array<atomic<u32>>`"
-        );
+        let words_per_element = element_words(&module, variable).with_context(|| format!(
+            "`{name}`: test bindings must be storage buffers of `array<u32>`, `array<atomic<u32>>`, `array<vec2u>` or `array<vec4u>`"
+        ))?;
         ensure!(
             bindings.insert(binding.binding),
             "`{name}`: @binding({}) is used twice; give each view of a buffer its own binding and use @{BUFFER_VIEW}",
             binding.binding
         );
-        storage.insert(name, binding.binding);
+        storage.insert(
+            name,
+            StorageBinding {
+                binding: binding.binding,
+                words_per_element,
+            },
+        );
     }
     ensure!(
         module.entry_points.is_empty(),

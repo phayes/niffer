@@ -1,4 +1,4 @@
-use crate::{CompiledModule, Mode, PlannedTest, ScalarValue, TestPlan};
+use crate::{CompiledModule, Mode, PlannedTest, ScalarValue, TestPlan, plan::BufferInit};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -55,7 +55,7 @@ pub struct ExportError {
 ///   `f32` values numerically: positive and negative zero are equal, and NaN
 ///   never matches.
 /// - `buffers`: each `@buffer` allocation, with its size in `words` and the
-///   `fill` value of every word, in declaration order.
+///   repeated `fill` value or the complete `data` array, in declaration order.
 /// - `bindings`: the `@group(1)` bindings the test entry point uses, each with
 ///   the index in `buffers` of the allocation bound there. Views of one
 ///   allocation share its index.
@@ -129,7 +129,7 @@ struct TestManifest<'a> {
     constants: BTreeMap<&'a str, f64>,
     results: ResultsManifest,
     expected: Vec<ExpectedWord>,
-    buffers: Vec<BufferManifest>,
+    buffers: Vec<BufferManifest<'a>>,
     bindings: Vec<BindingManifest>,
     setup: Vec<StepManifest<'a>>,
 }
@@ -149,9 +149,10 @@ struct ExpectedWord {
 }
 
 #[derive(Serialize)]
-struct BufferManifest {
-    words: u32,
-    fill: u32,
+#[serde(untagged)]
+enum BufferManifest<'a> {
+    Fill { words: u32, fill: u32 },
+    Data { words: u32, data: &'a [u32] },
 }
 
 #[derive(Serialize)]
@@ -202,9 +203,15 @@ impl<'a> TestManifest<'a> {
             buffers: test
                 .buffers
                 .iter()
-                .map(|buffer| BufferManifest {
-                    words: buffer.words,
-                    fill: buffer.fill,
+                .map(|buffer| match &buffer.init {
+                    BufferInit::Fill(fill) => BufferManifest::Fill {
+                        words: buffer.words,
+                        fill: *fill,
+                    },
+                    BufferInit::Data(data) => BufferManifest::Data {
+                        words: buffer.words,
+                        data,
+                    },
                 })
                 .collect(),
             bindings: bindings(&test.bindings),

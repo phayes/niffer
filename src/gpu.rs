@@ -1,4 +1,7 @@
-use crate::{PlannedTest, SkipReason, Status, TestOutcome, TestPlan, TestReport, plan::TestBuffer};
+use crate::{
+    PlannedTest, SkipReason, Status, TestOutcome, TestPlan, TestReport,
+    plan::{BufferInit, TestBuffer},
+};
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -379,7 +382,7 @@ impl Runner {
             bail!("GPU rejected the test harness: {error}");
         }
 
-        // Create the test's storage buffers, each filled with its value.
+        // Create the test's storage buffers, each with its own initial contents.
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let storage: Vec<_> = test
             .buffers
@@ -444,8 +447,7 @@ impl Runner {
         })
     }
 
-    // Creates a storage buffer of `buffer.words` words, each set to
-    // `buffer.fill`. Fails if the new buffer's memory cannot be written.
+    // Write little-endian words into a fresh allocation for each run.
     fn filled_buffer(&self, buffer: &TestBuffer) -> Result<wgpu::Buffer> {
         let created = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -453,14 +455,21 @@ impl Runner {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: true,
         });
-        let contents: Vec<u8> =
-            std::iter::repeat_n(buffer.fill.to_le_bytes(), buffer.words as usize)
-                .flatten()
-                .collect();
-        created
-            .slice(..)
-            .get_mapped_range_mut()?
-            .copy_from_slice(&contents);
+        {
+            let mut mapped = created.slice(..).get_mapped_range_mut()?;
+            match &buffer.init {
+                BufferInit::Fill(value) => {
+                    mapped.copy_from_slice(&value.to_le_bytes().repeat(buffer.words as usize))
+                }
+                BufferInit::Data(data) => {
+                    for (i, word) in data.iter().enumerate() {
+                        mapped
+                            .slice(4 * i..4 * i + 4)
+                            .copy_from_slice(&word.to_le_bytes());
+                    }
+                }
+            }
+        }
         created.unmap();
         Ok(created)
     }

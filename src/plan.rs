@@ -44,7 +44,13 @@ pub struct PlannedTest {
 #[derive(Clone, Debug)]
 pub(crate) struct TestBuffer {
     pub(crate) words: u32,
-    pub(crate) fill: u32,
+    pub(crate) init: BufferInit,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum BufferInit {
+    Fill(u32),
+    Data(Arc<[u32]>),
 }
 
 #[derive(Clone, Debug)]

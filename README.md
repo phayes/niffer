@@ -13,7 +13,7 @@ Choose `niffer` when you need these features. This also doubles as a list for wh
  - Expect values for i32, bool, matrices and arrays
  - Lane tests across workgroup sizes and modes
  - Independent 3D dispatch grids for setup steps and tests sharing buffers
- - Buffers sized and filled from literals
+ - Storage buffers initialized from a fill value, inline words or JSON fixtures
  - Failure output shows the actual value and expected value
 
 ## Get started
@@ -121,14 +121,49 @@ dispatch. Declare buffers in `@group(1)` and describe them on the test:
 
 - `@buffer(NAME, words, fill)` creates a fresh buffer of 32-bit words, all set
   to the fill value, for each run.
+- `@buffer(NAME, array(3u, 0u, 2u, 4u))` supplies the initial words inline.
+- `@buffer(NAME, fixture(scan.counts))` reads words from a named JSON fixture.
+  Both forms infer the word count and create a fresh buffer for each run.
 - `@buffer_view(VIEW, NAME)` gives another binding access to the same buffer.
 - `@setup(FUNCTION)` runs a separate dispatch before the test, sharing its
   buffers and workgroup size. Repeat it for steps that run in order.
 
-Buffers support `array<u32>` and `array<atomic<u32>>`. Setup functions return
+Use runtime-sized arrays of `u32`, `atomic<u32>`, `vec2u` or `vec4u`. Count
+32-bit words even for vector bindings. Four words hold two `vec2u` values
+or one `vec4u`. Each binding and view must contain whole elements.
+Setup functions return
 nothing and take the same supported argument forms as tests. Size buffers for
 the largest workgroup you run. Other resource bindings, such as textures and
 uniforms, are not supported.
+
+### Share test data with other tools
+
+Name a JSON file in `niffer.toml`. Paths are relative to the project directory.
+
+```toml
+[fixtures]
+scan = "tests/scan.json"
+```
+
+Each file contains an object whose fields are nonempty arrays of unsigned
+32-bit integers. Use WESL identifiers for the fixture and field names.
+
+```json
+{ "counts": [3, 0, 2, 4], "offsets": [0, 3, 3, 5] }
+```
+
+```wesl
+@group(1) @binding(0) var<storage, read> counts: array<vec2u>;
+
+@buffer(counts, fixture(scan.counts))
+@expects(vec2u(5u, 4u))
+fn test_pair_sum() -> vec2u {
+    return counts[0] + counts[1];
+}
+```
+
+`niffer check` validates the files, field references and buffer sizes without
+a GPU. `export-wgsl` embeds the resolved words in the test manifest.
 
 ### Run multiple workgroups
 
@@ -243,7 +278,7 @@ Beside each shader, `<module>.tests.json` lists what running its tests outside
 niffer needs, with one entry per test and configuration: the entry point and
 workgroup size, the size `override` and other override values, the expected
 words each lane writes to the results buffer at `@group(0) @binding(0)`, each
-`@buffer` allocation's size and fill value, which `@group(1)` bindings use which
+`@buffer` allocation's size and `fill` value or `data` array, which `@group(1)` bindings use which
 allocation, and the setup entry points in the order to dispatch them.
 Each test and setup entry has a `dispatch` array of X, Y and Z workgroup
 counts. Results are contiguous by local lane within each workgroup, with

@@ -1,5 +1,10 @@
 use crate::ScalarValue;
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, sync::Arc};
+
+/// Named sets of buffer data. `fixture(scan.counts)` reads the `counts`
+/// array of 32-bit words in the `scan` set. The words are shared across
+/// modes and configurations. Each GPU run gets its own writable copy.
+pub type Fixtures = BTreeMap<String, BTreeMap<String, Arc<[u32]>>>;
 use wesl::{resolver::Resolver, syntax::ModulePath};
 
 /// Identifies a shader `override`: a constant whose value can be set for a test run.
@@ -213,6 +218,8 @@ impl Mode {
 /// ```
 #[derive(Clone, Debug)]
 pub struct CompileOptions {
+    /// Data available to `@buffer(name, fixture(set.field))`.
+    pub fixtures: Fixtures,
     /// Shader variants to compile, in the order their plans and results appear.
     /// Supply at least one mode, with nonempty, distinct names. Each input
     /// module must contain a test enabled in at least one mode, but a mode's
@@ -229,6 +236,7 @@ impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             modes: vec![Mode::new("default")],
+            fixtures: Fixtures::new(),
             invocation: Configuration::new("invocation", 1),
             workgroups: vec![Configuration::new("workgroup_size=1", 1)],
         }

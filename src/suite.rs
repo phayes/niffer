@@ -1,6 +1,6 @@
 use crate::{
-    CompileError, CompileOptions, Configuration, Filter, Mode, OverrideRef, Runner, TestInput,
-    TestPlan, TestReport, compile,
+    CompileError, CompileOptions, Configuration, Filter, Fixtures, Mode, OverrideRef, Runner,
+    TestInput, TestPlan, TestReport, compile,
 };
 use std::collections::BTreeSet;
 
@@ -38,6 +38,8 @@ const INVOCATION: &str = "invocation";
 /// ```
 #[derive(Clone, Debug)]
 pub struct Suite {
+    /// Data available to `@buffer(name, fixture(set.field))`.
+    pub fixtures: Fixtures,
     /// Feature-flag combinations to test. Provide at least one mode, with
     /// distinct names. Each test module must have tests in at least one mode.
     pub modes: Vec<Mode>,
@@ -68,6 +70,7 @@ impl Default for Suite {
     fn default() -> Self {
         Self {
             modes: vec![Mode::new("default")],
+            fixtures: Fixtures::new(),
             sizes: DEFAULT_SIZES.to_vec(),
             optional_sizes: DEFAULT_OPTIONAL_SIZES.to_vec(),
             size_overrides: Vec::new(),
@@ -213,6 +216,7 @@ impl Suite {
                 .collect::<Vec<_>>()
         };
         let options = CompileOptions {
+            fixtures: self.fixtures.clone(),
             modes: self.modes.clone(),
             invocation: self.configuration(INVOCATION.into(), 1),
             workgroups: [sized(&self.sizes, true), sized(&self.optional_sizes, false)].concat(),
@@ -326,6 +330,7 @@ mod tests {
             modes,
             sizes: vec![3],
             optional_sizes: Vec::new(),
+            fixtures: Fixtures::new(),
             size_overrides: vec![size_override.parse().unwrap()],
         };
         let compiled = suite(
@@ -375,6 +380,7 @@ mod tests {
             modes: vec![Mode::new("plain"), extra],
             sizes: vec![3],
             optional_sizes: Vec::new(),
+            fixtures: Fixtures::new(),
             size_overrides: vec![
                 "package::tests::NEDED".parse().unwrap(),
                 // EXTRA exists in the extra mode, so it must not be reported as unmatched.
