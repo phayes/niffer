@@ -2200,15 +2200,16 @@ fn validate_mapped(
     })
 }
 
-/// Validates a parsed module, rejecting subgroup operations.
+/// Validates a parsed shader with subgroup operations disabled. Ray queries
+/// are allowed under the same rules as in [`validate_with_subgroups`].
 pub(super) fn validate(module: &naga::Module) -> Result<naga::valid::ModuleInfo> {
     validate_with_subgroups(module, false).context("Naga validation failed")
 }
 
-// Checks a parsed shader for validation errors, preserving their source spans.
-// Allows optional subgroup operations only when `subgroups` is true. Always
-// allows ray queries, because Naga accepts them only in a shader that contains
-// `enable wgpu_ray_query;`.
+// Keep source locations so diagnostics can point to the failing expression.
+// Enable subgroup operations only when the mode requests them. All modes
+// allow ray queries because Naga accepts them only in a shader that contains
+// `enable wgpu_ray_query;`. An imported module can supply this directive.
 fn validate_with_subgroups(
     module: &naga::Module,
     subgroups: bool,

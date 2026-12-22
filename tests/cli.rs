@@ -239,8 +239,8 @@ fn check_compiles_consumer_shaders_in_every_mode() {
     );
 }
 
-// Ray queries come from a library module here, so this also checks that its
-// `enable` directive reaches the shader that imports it.
+// The consumer relies on its import to enable ray queries. Removing the
+// library's directive should make the same consumer fail in `niffer check`.
 #[test]
 fn check_accepts_ray_queries_only_when_enabled() {
     let project = consumer_fixture();
