@@ -624,3 +624,71 @@ fn fixtures_are_resolved_relative_to_the_project_and_embedded_in_exports() {
         );
     }
 }
+
+#[test]
+fn consumer_variants_select_roots_without_multiplying_tests() {
+    let project = consumer_fixture();
+    let dir = project.path();
+    edit(
+        dir,
+        "niffer.toml",
+        "[compile]",
+        "[tests]\nmetal_strict_math = true\n[compile]",
+    );
+    edit(
+        dir,
+        "niffer.toml",
+        "dirs = [\"consumers\"]",
+        r#"dirs = ["consumers"]
+[[compile.variants]]
+name = "small"
+modules = ["package::blur"]
+[[compile.variants]]
+name = "large"
+modules = ["package::blur"]
+features = { wide = true }
+"#,
+    );
+    let output = niffer(dir, &["check", "--mode", "wide"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("package::blur (small, large)"), "{text}");
+    assert!(text.contains("package::common (wide)"), "{text}");
+    assert!(
+        text.contains("7 test/configuration(s) in 1 mode(s)"),
+        "{text}"
+    );
+    let output = niffer(dir, &["export-wgsl", "out"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let read = |name: &str| {
+        fs::read_to_string(dir.join(format!("out/{name}/compile/package/blur.wgsl"))).unwrap()
+    };
+    assert_ne!(read("small"), read("large"));
+    assert!(!dir.join("out/plain/compile/package/blur.wgsl").exists());
+    edit(dir, "niffer.toml", "large", "small");
+    assert!(stderr(&niffer(dir, &["check"])).contains("duplicate compile variant"));
+    edit(dir, "niffer.toml", "package::blur", "package::typo");
+    assert!(stderr(&niffer(dir, &["check"])).contains("unknown compile module"));
+}
+
+#[test]
+fn typed_storage_uses_padded_array_stride() {
+    let project = fixture();
+    let dir = project.path();
+    let file = "shaders/typed.test.wesl";
+    fs::write(
+        dir.join(file),
+        r#"
+struct Point { p: vec3f, }
+@group(1) @binding(0) var<storage, read> points: array<Point>;
+@buffer(points, 8u, 0u)
+@expects(0.0)
+fn test_read() -> f32 { return points[1].p.z; }
+"#,
+    )
+    .unwrap();
+    let output = niffer(dir, &["check"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    edit(dir, file, "8u", "6u");
+    assert!(!niffer(dir, &["check"]).status.success());
+}

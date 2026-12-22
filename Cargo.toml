@@ -17,7 +17,7 @@ clap = { version = "4.6", features = ["derive"] }
 # adds WGSL's `unrestricted_pointer_parameters`. Both are pinned to the same
 # commit of our fork so only one copy of naga is built; projects that use niffer
 # alongside their own wgpu should depend on this same commit.
-naga ={ git = "https://github.com/phayes/wgpu", rev = "644baca7df94cbb4f20115c440abb5247a1f211b", features = ["wgsl-in"] }
+naga ={ git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651", features = ["wgsl-in"] }
 pollster = "1.0"
 rayon = "1.12.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -26,7 +26,7 @@ thiserror = "2.0"
 toml = "1.1"
 walkdir = "2.5"
 wesl = "=0.6.0"
-wgpu = { git = "https://github.com/phayes/wgpu", rev = "644baca7df94cbb4f20115c440abb5247a1f211b" }
+wgpu = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }
 
 [dev-dependencies]
 tempfile = "3.27"

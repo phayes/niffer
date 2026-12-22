@@ -72,9 +72,18 @@ pub struct Runner {
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter_info: Option<wgpu::AdapterInfo>,
+    metal_strict_math: bool,
 }
 
 impl Runner {
+    /// Request safe arithmetic and precise functions for all Metal test and
+    /// setup pipelines. Off by default. Other backends ignore the option.
+    #[must_use]
+    pub fn with_metal_strict_math(mut self, enabled: bool) -> Self {
+        self.metal_strict_math = enabled;
+        self
+    }
+
     /// Creates a runner from a device and its matching queue.
     ///
     /// Enable `wgpu::Features::SUBGROUP` on the device if your plans require it.
@@ -83,6 +92,7 @@ impl Runner {
         Self {
             device,
             queue,
+            metal_strict_math: false,
             adapter_info: None,
         }
     }
@@ -159,6 +169,7 @@ impl Runner {
         Ok(Self {
             device,
             queue,
+            metal_strict_math: false,
             adapter_info: Some(info),
         })
     }
@@ -367,6 +378,7 @@ impl Runner {
                     entry_point: Some(entry_point),
                     compilation_options: wgpu::PipelineCompilationOptions {
                         constants: &constants,
+                        metal_strict_math: self.metal_strict_math,
                         ..Default::default()
                     },
                     cache: None,

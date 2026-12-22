@@ -781,7 +781,7 @@ fn invalid_storage_buffers_and_setup_fail_with_their_reason() {
             "group 0 belongs to the test harness",
         ),
         (
-            "@group(1) @binding(0) var<storage, read_write> b: array<f32>; @buffer(b, 1u, 0u) @expects(0.0) fn test_x() -> f32 { return b[0]; }".to_owned(),
+            "@group(1) @binding(0) var<storage, read_write> b: array<f32, 1>; @buffer(b, 1u, 0u) @expects(0.0) fn test_x() -> f32 { return b[0]; }".to_owned(),
             "must be storage buffers of",
         ),
         (

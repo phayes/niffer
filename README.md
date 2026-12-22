@@ -128,9 +128,10 @@ dispatch. Declare buffers in `@group(1)` and describe them on the test:
 - `@setup(FUNCTION)` runs a separate dispatch before the test, sharing its
   buffers and workgroup size. Repeat it for steps that run in order.
 
-Use runtime-sized arrays of `u32`, `atomic<u32>`, `vec2u` or `vec4u`. Count
-32-bit words even for vector bindings. Four words hold two `vec2u` values
-or one `vec4u`. Each binding and view must contain whole elements.
+Use runtime-sized storage arrays with a stride divisible by four bytes.
+Count raw 32-bit words including padding. For instance, each element of
+`array<vec3f>` takes four words. For structs use the WGSL storage layout.
+Each binding and view must contain whole elements.
 Setup functions return
 nothing and take the same supported argument forms as tests. Size buffers for
 the largest workgroup you run. Other resource bindings, such as textures and
@@ -371,6 +372,32 @@ In each mode, every shader is linked with the library and `[packages]` using
 that mode's feature flags, keeps its entry points, and must pass Naga
 validation. Subgroup operations are allowed only in modes with
 `subgroups = true`. Pipeline overrides without a default are left unset.
+
+To compile selected shaders with their own settings, list exact module
+paths in a named variant. For example, this consumer reads a shared buffer
+through a read-only pointer.
+
+```toml
+[[compile.variants]]
+name = "read_only"
+modules = ["package::blur"]
+features = { read_only = true }
+```
+
+Named roots compile only in their explicit variants, including when using
+`--mode`. Unlisted roots still compile in each selected test mode. All
+files remain available to imports. Name a root in multiple variants to
+exercise several feature combinations. Each variant has its own export
+directory and can set `subgroups = true`. Variant names must be unique.
+Variants never add runs to the test suite.
+
+### Set Metal arithmetic
+
+Use `metal_strict_math = true` in `[tests]` to request safe arithmetic and
+precise functions on Metal for both setup and test pipelines. The default
+is false. Other backends ignore this option. For the Rust API use
+`Runner::with_metal_strict_math`. When running exported WGSL separately,
+set the same pipeline option on the host.
 
 ### Choose workgroup sizes and modes
 

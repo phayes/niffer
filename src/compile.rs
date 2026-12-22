@@ -1083,27 +1083,16 @@ fn element_words(module: &naga::Module, variable: &naga::GlobalVariable) -> Opti
         return None;
     }
     let naga::TypeInner::Array {
-        base,
+        stride,
         size: naga::ArraySize::Dynamic,
         ..
     } = module.types[variable.ty].inner
     else {
         return None;
     };
-    match module.types[base].inner {
-        naga::TypeInner::Scalar(naga::Scalar::U32) | naga::TypeInner::Atomic(naga::Scalar::U32) => {
-            Some(1)
-        }
-        naga::TypeInner::Vector {
-            size: naga::VectorSize::Bi,
-            scalar: naga::Scalar::U32,
-        } => Some(2),
-        naga::TypeInner::Vector {
-            size: naga::VectorSize::Quad,
-            scalar: naga::Scalar::U32,
-        } => Some(4),
-        _ => None,
-    }
+    // Naga has computed the storage layout including struct and vector
+    // padding. Initialization and views always operate on raw words.
+    (stride > 0 && stride.is_multiple_of(4)).then_some(stride / 4)
 }
 
 // One `@pipeline_override(target, value)` attribute, before its target is
@@ -1701,7 +1690,7 @@ fn plan_module(
             binding.group
         );
         let words_per_element = element_words(&module, variable).with_context(|| format!(
-            "`{name}`: test bindings must be storage buffers of `array<u32>`, `array<atomic<u32>>`, `array<vec2u>` or `array<vec4u>`"
+            "`{name}`: test bindings must be storage buffers of runtime-sized arrays with a whole-word stride"
         ))?;
         ensure!(
             bindings.insert(binding.binding),

@@ -119,10 +119,23 @@
 //!
 //! niffer searches these directories recursively for `.wesl` files, excluding
 //! files with the configured test suffix (by default, `.test.wesl`). Each file
-//! is compiled separately in every selected mode. For example, `blur.wesl`
+//! is compiled separately in every selected mode by default. For example, `blur.wesl`
 //! becomes `package::blur`. Within these shaders, `package::` imports refer to
 //! other files in the compile directories. Import the library and dependencies
 //! using their configured names.
+//!
+//! Use named variants for roots that need their own WESL flags.
+//!
+//! ```toml
+//! [[compile.variants]]
+//! name = "wide_blur"
+//! modules = ["package::blur"]
+//! features = { wide = true }
+//! ```
+//!
+//! A listed root compiles only in its explicit variants, including when the
+//! CLI filters test modes. Other roots follow the selected test modes.
+//! The full set of sources remains available for imports in each variant.
 //!
 //! Compilation combines each shader with its imports and checks the resulting
 //! WGSL with Naga, the shader validator. A mode's feature flags control `@if`
@@ -134,7 +147,11 @@
 //! `check`, `test`, and `export-wgsl` all compile these files. If any fails,
 //! `test` runs no tests and `export-wgsl` writes no shaders. Missing directories
 //! and a search with no matching shaders are errors. Omitting `[compile]` or
-//! setting `dirs = []` disables this check.
+//! setting `dirs = []` disables this check. Variants require compile directories.
+//!
+//! Set `metal_strict_math = true` under `[tests]` to request safe arithmetic
+//! and precise functions on Metal. The CLI uses this for test and setup
+//! pipelines. Library callers configure [`crate::Runner::with_metal_strict_math`].
 //!
 //! # Workgroup sizes
 //!
@@ -400,6 +417,10 @@ pub struct Project {
     /// Directories from `[compile] dirs`, searched recursively for `.wesl`
     /// files to compile without running. An empty list disables this check.
     pub compile_dirs: Vec<PathBuf>,
+    /// Explicit modes for individual consumer roots, independent of the test suite.
+    pub compile_variants: Vec<CompileVariant>,
+    /// Use strict arithmetic for test and setup pipelines on Metal.
+    pub metal_strict_math: bool,
     /// Shader directories for the project library and its dependencies, keyed
     /// by WESL import name. Cargo entries are resolved to shader directories.
     /// The name `package` is reserved for discovered test or compile files.
@@ -552,6 +573,8 @@ impl Project {
                 .tests
                 .suffix
                 .unwrap_or_else(|| DEFAULT_SUFFIX.to_owned()),
+            metal_strict_math: config.tests.metal_strict_math,
+            compile_variants: config.compile.variants,
             compile_dirs: config
                 .compile
                 .dirs
@@ -820,6 +843,7 @@ struct LibrarySection {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct TestsSection {
+    metal_strict_math: bool,
     dirs: Option<Vec<PathBuf>>,
     suffix: Option<String>,
 }
@@ -828,7 +852,24 @@ struct TestsSection {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct CompileSection {
+    variants: Vec<CompileVariant>,
     dirs: Vec<PathBuf>,
+}
+
+/// One explicit feature combination for selected roots in `[compile] dirs`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompileVariant {
+    /// Export folder and diagnostic label, unique across variants.
+    pub name: String,
+    /// Exact root paths, including the package prefix.
+    pub modules: Vec<String>,
+    /// Feature settings for each selected root and its dependencies.
+    #[serde(default)]
+    pub features: BTreeMap<String, bool>,
+    /// Allow subgroup operations in this variant.
+    #[serde(default)]
+    pub subgroups: bool,
 }
 
 // The [workgroups] section overrides lane counts and size-dependent shader constants.

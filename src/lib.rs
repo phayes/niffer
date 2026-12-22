@@ -216,7 +216,7 @@
 //! ## Storage buffers and setup steps
 //!
 //! Use storage buffers to test functions that read or modify data across
-//! dispatches. Declare runtime-sized arrays of `u32`, `atomic<u32>`, `vec2u` or `vec4u` in
+//! dispatches. Declare runtime-sized storage arrays with whole-word strides in
 //! `@group(1)`, each with a distinct binding number, then add these attributes
 //! to the test:
 //!
@@ -266,7 +266,9 @@
 //!   read-write and read-only bindings.
 //! - Size buffers for every configured workgroup size. The word count is fixed
 //!   across all lane counts. Each binding and view must contain a whole
-//!   number of elements. A `vec2u` takes two words and a `vec4u` takes four.
+//!   number of elements. Include padding in the stride. For example, a `vec2u`
+//!   takes two words and both `vec3f` and `vec4u` take four. Structs use the
+//!   same storage layout as the compiled shader.
 //!
 //! Invalid declarations fail during compilation. GPU limit checks include
 //! each buffer and the largest workgroup memory requirement across all steps.

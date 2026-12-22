@@ -4,7 +4,7 @@
 //! options. See [`niffer::config`] for project settings in `niffer.toml` and
 //! `wesl.toml`.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use niffer::{
     CompiledModule, Filter, Runner, TestFiles, TestInput,
@@ -133,6 +133,9 @@ fn run(cli: Cli) -> Result<bool> {
     let compiled = project.suite.compile(&input);
     let shaders = match compile_files {
         Some(files) => compile_shaders(&project, files)?,
+        None if !project.compile_variants.is_empty() => {
+            bail!("compile variants require [compile] dirs")
+        }
         None => Vec::new(),
     };
     let mut out = io::stdout().lock();
@@ -163,7 +166,7 @@ fn run(cli: Cli) -> Result<bool> {
     };
 
     // Request a GPU only for the test command.
-    let runner = Runner::new()?;
+    let runner = Runner::new()?.with_metal_strict_math(project.metal_strict_math);
     let report = compiled.run(&runner, &filter);
     write_report(&mut out, &report, verbose)?;
     if !report.is_success() {
@@ -177,18 +180,61 @@ fn run(cli: Cli) -> Result<bool> {
     Ok(report.is_success())
 }
 
-// Compile discovered shaders in every selected mode. A separate router lets
-// their `package::` imports refer to other compile files while retaining the
-// project's library and dependency imports.
+// Explicit variants select roots, never dependencies. All compile files
+// stay mounted so imports use the feature flags of the importing root.
 fn compile_shaders(project: &Project, files: TestFiles) -> Result<Vec<CompiledModule>> {
-    let modules = files.modules();
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut roots: BTreeMap<_, _> = files
+        .modules()
+        .into_iter()
+        .map(|path| (path.to_string(), path))
+        .collect();
     let mut router = project.router()?;
     router.mount_resolver(TestFiles::ROOT.parse()?, files);
-    let input = TestInput {
-        resolver: &router,
-        modules,
-    };
-    Ok(niffer::compile_modules(&input, &project.suite.modes)?)
+    let mut names = BTreeSet::new();
+    let mut explicit = BTreeSet::new();
+    let mut results = Vec::new();
+    for variant in &project.compile_variants {
+        let name = &variant.name;
+        ensure!(
+            !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\']),
+            "invalid compile variant name `{name}`"
+        );
+        ensure!(names.insert(name), "duplicate compile variant `{name}`");
+        ensure!(
+            !variant.modules.is_empty(),
+            "compile variant `{name}` needs at least one module"
+        );
+        let mut modules = Vec::new();
+        for root in &variant.modules {
+            let Some(path) = roots.get(root) else {
+                bail!("unknown compile module `{root}` in variant `{name}`");
+            };
+            explicit.insert(root);
+            modules.push(path.clone());
+        }
+        let mode = niffer::Mode {
+            name: name.clone(),
+            features: variant.features.clone(),
+            enable_subgroups: variant.subgroups,
+        };
+        let input = TestInput {
+            resolver: &router,
+            modules,
+        };
+        results.extend(niffer::compile_modules(&input, &[mode])?);
+    }
+    for root in explicit {
+        roots.remove(root);
+    }
+    if !roots.is_empty() {
+        let input = TestInput {
+            resolver: &router,
+            modules: roots.into_values().collect(),
+        };
+        results.extend(niffer::compile_modules(&input, &project.suite.modes)?);
+    }
+    Ok(results)
 }
 
 // Load an explicit project path, or search from the current directory
