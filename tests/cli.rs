@@ -239,6 +239,50 @@ fn check_compiles_consumer_shaders_in_every_mode() {
     );
 }
 
+// Ray queries come from a library module here, so this also checks that its
+// `enable` directive reaches the shader that imports it.
+#[test]
+fn check_accepts_ray_queries_only_when_enabled() {
+    let project = consumer_fixture();
+    let library = "enable wgpu_ray_query;
+        public fn blocked(scene: acceleration_structure, start: vec3f, towards: vec3f) -> bool {
+            var query: ray_query;
+            rayQueryInitialize(&query, scene, RayDesc(4u, 0xffu, 0.0, 1.0, start, towards));
+            while rayQueryProceed(&query) {}
+            return rayQueryGetCommittedIntersection(&query).kind != RAY_QUERY_INTERSECTION_NONE;
+        }";
+    let consumer = "import basic::trace::blocked;
+        @group(0) @binding(0) var scene: acceleration_structure;
+        @group(0) @binding(1) var<storage, read_write> result: u32;
+        @compute @workgroup_size(1) fn main() {
+            result = u32(blocked(scene, vec3f(), vec3f(0.0, 0.0, 1.0)));
+        }";
+    fs::write(project.path().join("shaders/trace.wesl"), library).unwrap();
+    fs::write(project.path().join("consumers/shadow.wesl"), consumer).unwrap();
+    let output = niffer(project.path(), &["check"]);
+    assert!(output.status.success(), "{}", stdout(&output));
+    assert!(
+        stdout(&output).contains("  OK package::shadow (plain, wide)\n"),
+        "{}",
+        stdout(&output)
+    );
+
+    edit(
+        project.path(),
+        "shaders/trace.wesl",
+        "enable wgpu_ray_query;",
+        "",
+    );
+    let output = niffer(project.path(), &["check"]);
+    assert!(!output.status.success(), "{}", stdout(&output));
+    assert!(
+        stdout(&output).contains("FAIL package::shadow")
+            && stdout(&output).contains("wgpu_ray_query"),
+        "{}",
+        stdout(&output)
+    );
+}
+
 #[test]
 fn consumer_failures_are_mapped_to_source_and_stop_other_commands() {
     let project = consumer_fixture();

@@ -2200,22 +2200,21 @@ fn validate_mapped(
     })
 }
 
-/// Validates a parsed module without optional GPU capabilities.
+/// Validates a parsed module, rejecting subgroup operations.
 pub(super) fn validate(module: &naga::Module) -> Result<naga::valid::ModuleInfo> {
     validate_with_subgroups(module, false).context("Naga validation failed")
 }
 
 // Checks a parsed shader for validation errors, preserving their source spans.
-// Allows optional subgroup operations only when `subgroups` is true.
+// Allows optional subgroup operations only when `subgroups` is true. Always
+// allows ray queries, because Naga accepts them only in a shader that contains
+// `enable wgpu_ray_query;`.
 fn validate_with_subgroups(
     module: &naga::Module,
     subgroups: bool,
 ) -> Result<naga::valid::ModuleInfo, Box<naga::WithSpan<naga::valid::ValidationError>>> {
-    let capabilities = if subgroups {
-        naga::valid::Capabilities::SUBGROUP
-    } else {
-        naga::valid::Capabilities::empty()
-    };
+    let mut capabilities = naga::valid::Capabilities::RAY_QUERY;
+    capabilities.set(naga::valid::Capabilities::SUBGROUP, subgroups);
     naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities).validate(module)
 }
 

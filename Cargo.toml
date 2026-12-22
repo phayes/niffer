@@ -25,7 +25,8 @@ serde_json = "1.0"
 thiserror = "2.0"
 toml = "1.1"
 walkdir = "2.5"
-wesl = "=0.6.0"
+# `naga-ext` parses wgpu's shader extensions, such as ray queries.
+wesl = { version = "=0.6.0", features = ["naga-ext"] }
 wgpu = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }
 
 [dev-dependencies]

@@ -373,6 +373,11 @@ that mode's feature flags, keeps its entry points, and must pass Naga
 validation. Subgroup operations are allowed only in modes with
 `subgroups = true`. Pipeline overrides without a default are left unset.
 
+These shaders can use wgpu's ray queries, which search a scene with the GPU's
+ray tracing hardware. Add `enable wgpu_ray_query;` to each file that uses them.
+Niffer cannot run them: tests can't bind an `acceleration_structure`, the scene
+a ray query searches. Browsers' WGSL compilers don't accept the extension.
+
 To compile selected shaders with their own settings, list exact module
 paths in a named variant. For example, this consumer reads a shared buffer
 through a read-only pointer.
