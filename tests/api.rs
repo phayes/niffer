@@ -2112,3 +2112,309 @@ fn buffer_initializers_and_views_are_checked_before_gpu_execution() {
         assert!(error.contains(reason), "{attributes}: {error}");
     }
 }
+
+#[test]
+fn gpu_textures_of_each_dimension_are_zeroed_filled_and_viewed() {
+    // Give X, Y and Z different place values so the result reveals swapped axes.
+    let source = "
+        @group(1) @binding(0) var line_out: texture_storage_1d<r32uint, write>;
+        @group(1) @binding(1) var line: texture_1d<u32>;
+        @group(1) @binding(6) var plane_out: texture_storage_2d<rgba16sint, write>;
+        @group(1) @binding(3) var plane: texture_2d<i32>;
+        @group(1) @binding(4) var volume: texture_storage_3d<r32float, read_write>;
+        @group(1) @binding(5) var volume_view: texture_3d<f32>;
+        @group(1) @binding(2) var<storage, read_write> words: array<u32>;
+        fn fill(@builtin(workgroup_id) id: vec3u) {
+            let code = id.x + 10u * id.y + 100u * id.z;
+            // Write each texel of the smaller textures from only one workgroup.
+            if id.z == 0u {
+                if id.y == 0u { textureStore(line_out, id.x, vec4u(id.x + 1u)); }
+                textureStore(plane_out, id.xy, vec4i(-i32(id.x + 10u * id.y)));
+            }
+            textureStore(volume, id, vec4f(f32(code)));
+        }
+        fn double(@builtin(workgroup_id) id: vec3u) {
+            textureStore(volume, id, 2.0 * textureLoad(volume, id));
+        }
+
+        @texture(line_out, r32uint, 5) @texture_view(line, line_out)
+        @texture(plane_out, rgba16sint, 5, 3) @texture_view(plane, plane_out)
+        @texture(volume, r32float, 5, 3, 2) @texture_view(volume_view, volume)
+        @setup(fill, 5, 3, 2) @setup(double, 5, 3, 2)
+        @expects(vec3f(5.0, -24.0, 248.0))
+        fn test_last_texels() -> vec3f {
+            return vec3f(
+                f32(textureLoad(line, 4, 0).x),
+                f32(textureLoad(plane, vec2u(4, 2), 0).x),
+                textureLoad(volume_view, vec3u(4, 2, 1), 0).x,
+            );
+        }
+
+        @texture(line, r32uint, 5) @texture(plane, rgba16sint, 5, 3) @texture(volume_view, r32float, 5, 3, 2)
+        @buffer(words, 1u, 7u)
+        @expects(array(5u, 5u, 3u, 5u, 3u, 2u, 7u))
+        fn test_sizes_beside_a_buffer() -> array<u32, 7> {
+            let p = textureDimensions(plane);
+            let v = textureDimensions(volume_view);
+            return array(textureDimensions(line), p.x, p.y, v.x, v.y, v.z, words[0]);
+        }
+
+        // The last texel must start at zero even though test_last_texels writes there.
+        @texture(volume, r32float, 5, 3, 2)
+        @expects(0.0)
+        fn test_fresh() -> f32 { return textureLoad(volume, vec3u(4, 2, 1)).x; }
+    ";
+    let report = niffer::Runner::new()
+        .unwrap()
+        .run(&compile(source).unwrap());
+    assert_eq!(report.passed(), 3, "{report:#?}");
+}
+
+#[test]
+fn gpu_samplers_apply_their_filter_and_edge_rule() {
+    // The ramp holds 0, 1, 2 and 3. Sampling 1.5 texel widths to the left
+    // of the ramp distinguishes clamping (0), repeating (2) and mirroring (1).
+    let source = |filter: &str, edge: &str, u: &str, expected: &str| {
+        format!(
+            "@group(1) @binding(0) var ramp_out: texture_storage_2d<rgba16float, write>;
+            @group(1) @binding(1) var ramp: texture_2d<f32>;
+            @group(1) @binding(2) var s: sampler;
+            fn fill(@builtin(workgroup_id) id: vec3u) {{ textureStore(ramp_out, id.xy, vec4f(f32(id.x))); }}
+            @texture(ramp_out, rgba16float, 4, 1) @texture_view(ramp, ramp_out)
+            @sampler(s, {filter}, {edge}) @setup(fill, 4, 1, 1)
+            @expects(true)
+            fn test_sample() -> bool {{
+                return abs(textureSampleLevel(ramp, s, vec2f({u}, 0.5), 0.0).x - {expected}) < 0.02;
+            }}"
+        )
+    };
+    let runner = niffer::Runner::new().unwrap();
+    for (filter, edge, u, expected) in [
+        ("nearest", "clamp_to_edge", "-0.375", "0.0"),
+        ("nearest", "repeat", "-0.375", "2.0"),
+        ("nearest", "mirror_repeat", "-0.375", "1.0"),
+        ("nearest", "clamp_to_edge", "0.45", "1.0"),
+        ("linear", "clamp_to_edge", "0.45", "1.3"),
+    ] {
+        let report = runner.run(&compile(&source(filter, edge, u, expected)).unwrap());
+        assert_eq!(report.passed(), 1, "{filter} {edge} at {u}: {report:#?}");
+    }
+}
+
+#[test]
+fn gpu_accepts_every_documented_texture_format() {
+    let mut source = String::new();
+    for (format, scalar, value) in [
+        ("rgba8unorm", "f32", "1.0"),
+        ("rgba8snorm", "f32", "-1.0"),
+        ("rgba8uint", "u32", "200u"),
+        ("rgba8sint", "i32", "-100i"),
+        ("rgba16uint", "u32", "60000u"),
+        ("rgba16sint", "i32", "-30000i"),
+        ("rgba16float", "f32", "-0.5"),
+        ("r32uint", "u32", "4000000000u"),
+        ("r32sint", "i32", "-2000000000i"),
+        ("r32float", "f32", "0.1f"),
+        ("rg32uint", "u32", "4000000000u"),
+        ("rg32sint", "i32", "-2000000000i"),
+        ("rg32float", "f32", "0.1f"),
+        ("rgba32uint", "u32", "4000000000u"),
+        ("rgba32sint", "i32", "-2000000000i"),
+        ("rgba32float", "f32", "0.1f"),
+    ] {
+        let binding = 2 * source.matches("@expects").count();
+        source += &format!(
+            "@group(1) @binding({binding}) var {format}_out: texture_storage_2d<{format}, write>;
+            @group(1) @binding({}) var {format}_in: texture_2d<{scalar}>;
+            fn write_{format}() {{ textureStore({format}_out, vec2u(1, 0), vec4<{scalar}>({value})); }}
+            @texture({format}_out, {format}, 2, 1) @texture_view({format}_in, {format}_out)
+            @setup(write_{format}) @expects({value})
+            fn test_{format}() -> {scalar} {{ return textureLoad({format}_in, vec2u(1, 0), 0).x; }}\n",
+            binding + 1,
+        );
+    }
+    let report = niffer::Runner::new()
+        .unwrap()
+        .run(&compile(&source).unwrap());
+    assert_eq!(report.passed(), 16, "{report:#?}");
+}
+
+#[test]
+fn texture_mistakes_are_reported_without_a_gpu() {
+    let sampled = "textureSampleLevel(t, s, vec2f(0.5), 0.0).x";
+    let loaded = "textureLoad(t, vec2u(0), 0).x";
+    for (attributes, body, reason) in [
+        // Check argument counts, sizes and supported names.
+        ("@texture(t, rgba16float)", loaded, "one to three sizes"),
+        (
+            "@texture(t, rgba16float, 4, 4, 4, 4)",
+            loaded,
+            "one to three sizes",
+        ),
+        (
+            "@texture(t, rgba16float, 4, 0)",
+            loaded,
+            "sizes must be positive",
+        ),
+        ("@texture(t, rgba16float, 4, 1.5)", loaded, "u32 literals"),
+        (
+            "@texture(t, r16float, 4, 4)",
+            loaded,
+            "unsupported format `r16float`",
+        ),
+        ("@texture_view(v)", loaded, "expected two arguments"),
+        (
+            "@sampler(s, cubic, repeat)",
+            loaded,
+            "expected nearest or linear",
+        ),
+        ("@sampler(s, linear)", loaded, "a filter and an edge rule"),
+        // Check variable types, missing view sources and duplicate assignments.
+        (
+            "@texture(t, rgba16float, 4)",
+            loaded,
+            "`t` is a 2D texture, but the test gives 1 sizes",
+        ),
+        (
+            "@texture(t, rgba8uint, 4, 4)",
+            loaded,
+            "does not match rgba8uint",
+        ),
+        (
+            "@texture(w, r32float, 4, 4)",
+            "0.0",
+            "does not match r32float",
+        ),
+        (
+            "@texture(s, rgba16float, 4, 4)",
+            loaded,
+            "`s` is not a @group(1) texture variable",
+        ),
+        (
+            "@sampler(t, linear, repeat)",
+            loaded,
+            "`t` is not a @group(1) sampler variable",
+        ),
+        (
+            "@buffer(t, 4u, 0u)",
+            loaded,
+            "`t` is not a @group(1) storage variable",
+        ),
+        (
+            "@texture_view(t, w)",
+            loaded,
+            "`w` has no @texture in this test",
+        ),
+        (
+            "@texture(t, rgba16float, 4, 4) @texture(t, rgba16float, 4, 4)",
+            loaded,
+            "given a texture twice",
+        ),
+        (
+            "@sampler(s, linear, repeat) @sampler(s, linear, repeat)",
+            loaded,
+            "given a sampler twice",
+        ),
+        // Check for missing resources, unsupported sampling and conflicting views.
+        ("", loaded, "gives it no @texture or @texture_view"),
+        (
+            "@texture(t, rgba16float, 4, 4)",
+            sampled,
+            "gives it no @sampler",
+        ),
+        (
+            "@texture(t, rgba32float, 4, 4) @sampler(s, nearest, repeat)",
+            sampled,
+            "read it with textureLoad",
+        ),
+        (
+            "@texture(w, rgba16float, 4, 4) @texture_view(t, w) @setup(copy)",
+            "0.0",
+            "while writing it",
+        ),
+    ] {
+        let source = format!(
+            "@group(1) @binding(0) var t: texture_2d<f32>;
+            @group(1) @binding(1) var w: texture_storage_2d<rgba16float, write>;
+            @group(1) @binding(2) var s: sampler;
+            fn copy() {{ textureStore(w, vec2u(0), textureLoad(t, vec2u(1), 0)); }}
+            {attributes}
+            @expects(0.0) fn test_bad() -> f32 {{ return {body}; }}"
+        );
+        let error = compile(&source)
+            .expect_err(&format!("{attributes} should fail"))
+            .to_string();
+        assert!(error.contains(reason), "{attributes}: {error}");
+    }
+
+    // Reject unsupported shader types even when only a setup step uses them.
+    for (ty, reason) in [
+        ("texture_cube<f32>", "cube textures"),
+        ("texture_2d_array<f32>", "texture arrays"),
+        ("texture_depth_2d", "depth, multisampled"),
+        ("texture_multisampled_2d<f32>", "depth, multisampled"),
+        (
+            "texture_storage_2d<r8unorm, write>",
+            "must use one of these formats",
+        ),
+        (
+            "texture_storage_2d<rgba16float, read_write>",
+            "read_write access needs r32float",
+        ),
+        ("sampler_comparison", "samplers without comparison"),
+    ] {
+        let source = format!(
+            "@group(1) @binding(0) var x: {ty};
+            fn take(y: {ty}) {{}}
+            fn touch() {{ take(x); }}
+            @setup(touch) @expects(0u) fn test_bad() -> u32 {{ return 0u; }}"
+        );
+        let error = compile(&source)
+            .expect_err(&format!("{ty} should fail"))
+            .to_string();
+        assert!(error.contains(reason), "{ty}: {error}");
+    }
+}
+
+#[test]
+fn exported_manifests_describe_textures_and_samplers() {
+    let source = "
+        @group(1) @binding(0) var t: texture_storage_3d<rgba16float, write>;
+        @group(1) @binding(4) var v: texture_3d<f32>;
+        @group(1) @binding(2) var s: sampler;
+        fn fill() { textureStore(t, vec3u(0), vec4f(1.0)); }
+        @texture(t, rgba16float, 4, 3, 2) @texture_view(v, t) @sampler(s, linear, mirror_repeat)
+        @setup(fill) @expects(true)
+        fn test_export() -> bool { return textureSampleLevel(v, s, vec3f(0.0), 0.0).x > 0.0; }";
+    let dir = tempfile::tempdir().unwrap();
+    niffer::write_wgsl(
+        dir.path(),
+        &[(mode("default", &[]), compile(source).unwrap())],
+    )
+    .unwrap();
+    let text =
+        std::fs::read_to_string(dir.path().join("default/package/tests.tests.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let test = &manifest["tests"][0];
+    assert_eq!(
+        test["textures"],
+        serde_json::json!([{ "format": "rgba16float", "size": [4, 3, 2] }])
+    );
+    assert_eq!(
+        test["samplers"],
+        serde_json::json!([{ "filter": "linear", "address_mode": "mirror-repeat" }])
+    );
+    let mut bindings = test["bindings"].as_array().unwrap().clone();
+    bindings.sort_by_key(|b| b["binding"].as_u64());
+    assert_eq!(
+        bindings,
+        [
+            serde_json::json!({ "group": 1, "binding": 2, "sampler": 0 }),
+            serde_json::json!({ "group": 1, "binding": 4, "texture": 0 }),
+        ]
+    );
+    assert_eq!(
+        test["setup"][0]["bindings"],
+        serde_json::json!([{ "group": 1, "binding": 0, "texture": 0 }])
+    );
+}

@@ -14,6 +14,7 @@ Choose `niffer` when you need these features. This also doubles as a list for wh
  - Lane tests across workgroup sizes and modes
  - Independent 3D dispatch grids for setup steps and tests sharing buffers
  - Storage buffers initialized from a fill value, inline words or JSON fixtures
+ - Textures and samplers, including 3D and storage textures
  - Failure output shows the actual value and expected value
 
 ## Get started
@@ -132,10 +133,60 @@ Use runtime-sized storage arrays with a stride divisible by four bytes.
 Count raw 32-bit words including padding. For instance, each element of
 `array<vec3f>` takes four words. For structs use the WGSL storage layout.
 Each binding and view must contain whole elements.
-Setup functions return
-nothing and take the same supported argument forms as tests. Size buffers for
-the largest workgroup you run. Other resource bindings, such as textures and
-uniforms, are not supported.
+Setup functions return nothing and accept the same arguments as tests.
+Make sure each buffer can hold all the data your largest workgroup uses.
+Tests cannot bind uniform buffers.
+
+### Test textures
+
+Use a texture to test a shader that works on a line, a 2D image or a 3D
+volume. Each element of a texture is called a *texel*. Declare each texture
+and sampler in `@group(1)` with a distinct `@binding` number, then add
+attributes to the test function.
+
+- `@texture(NAME, format, x, y, z)` gives `NAME` a fresh texture filled with
+  zeroes on each run. Give the width for 1D, add the height for 2D and
+  include the depth for 3D. Each size must be a positive integer literal.
+- `@texture_view(VIEW, NAME)` lets `VIEW` use the same texels as `NAME`.
+- `@sampler(NAME, filter, edge)` controls how to read between texels and
+  beyond the edges. Choose `nearest` to pick one texel or `linear` to blend
+  nearby values. Use `clamp_to_edge` to extend the edge value, `repeat` to
+  tile the texture or `mirror_repeat` to flip every other tile.
+
+Here the setup step writes each texel's x coordinate through `volume_out`.
+The test reads through `volume` at the center of the texture, halfway
+between 1 and 2. Linear filtering gives an expected value of 1.5.
+
+```wesl
+@group(1) @binding(0) var volume_out: texture_storage_3d<rgba16float, write>;
+@group(1) @binding(1) var volume: texture_3d<f32>;
+@group(1) @binding(2) var smooth_sampler: sampler;
+
+// Store each texel's x coordinate.
+fn fill(@builtin(workgroup_id) id: vec3u) {
+    textureStore(volume_out, id, vec4f(f32(id.x)));
+}
+
+@texture(volume_out, rgba16float, 4, 2, 2)
+@texture_view(volume, volume_out)
+@sampler(smooth_sampler, linear, clamp_to_edge)
+@setup(fill, 4, 2, 2)
+@expects(true)
+fn test_halfway() -> bool {
+    let value = textureSampleLevel(volume, smooth_sampler, vec3f(0.5), 0.0).x;
+    return abs(value - 1.5) < 0.01;
+}
+```
+
+niffer supports 16 [texture formats](src/lib.rs). Use `rgba8unorm`,
+`rgba8snorm` or `rgba16float` with a sampler. For other formats, read a
+texel directly with `textureLoad`. To read and write through one storage
+variable, use `read_write` with `r32float`, `r32uint` or `r32sint`.
+
+Use separate steps to write a texture and sample it through another view.
+Run `niffer check` to catch incompatible formats and conflicting views
+without a GPU. The [blur example](examples/shaders/texture/blur.test.wesl)
+shows how to sample a 3D texture and update a texture in place.
 
 ### Share test data with other tools
 
@@ -275,12 +326,17 @@ example, module `package::math::div` in mode `default` is saved as
 for tests and setup steps. To run an exported workgroup test, supply its size
 through the generated `override`, which has no default value.
 
-Beside each shader, `<module>.tests.json` lists what running its tests outside
-niffer needs, with one entry per test and configuration: the entry point and
-workgroup size, the size `override` and other override values, the expected
-words each lane writes to the results buffer at `@group(0) @binding(0)`, each
-`@buffer` allocation's size and `fill` value or `data` array, which `@group(1)` bindings use which
-allocation, and the setup entry points in the order to dispatch them.
+To run tests outside niffer, open `<module>.tests.json` beside the exported
+shader. Each test and configuration has an entry with the entry point,
+workgroup size, size `override` and other override values. It also lists the
+words each lane should write to the results buffer at `@group(0) @binding(0)`.
+
+The manifest gives each buffer's size and initial `fill` value or `data`
+array, each texture's format and dimensions, and each sampler's settings.
+Run the setup steps in the listed order before the test. Use each step's
+`bindings` to connect its `@group(1)` variables to the listed resources.
+Reuse those resources across steps so the test sees what setup wrote.
+
 Each test and setup entry has a `dispatch` array of X, Y and Z workgroup
 counts. Results are contiguous by local lane within each workgroup, with
 workgroups ordered by X fastest, then Y, then Z. Compare

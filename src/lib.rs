@@ -162,9 +162,8 @@
 //!   of temporary storage, call the operation repeatedly within one test.
 //!
 //! Write tests as ordinary functions without compute entry-point attributes.
-//! Test modules and imported dependencies can declare the storage buffers
-//! described below. Other resource bindings, such as textures and uniforms,
-//! are not supported.
+//! Your test module or a module it imports can declare storage buffers,
+//! textures and samplers. These are the only resource types tests can bind.
 //!
 //! ### Subgroup operations
 //!
@@ -272,6 +271,69 @@
 //!
 //! Invalid declarations fail during compilation. GPU limit checks include
 //! each buffer and the largest workgroup memory requirement across all steps.
+//!
+//! ## Textures and samplers
+//!
+//! A texture holds a line, image or volume of values called *texels*. Declare
+//! each texture and sampler in `@group(1)` with its own `@binding` number.
+//! Use the variable names in attributes on the test function.
+//!
+//! - **`@texture(NAME, format, x, y, z)`** creates a new texture for each run.
+//!   All texels start at zero. Supply just the width for 1D, width and height
+//!   for 2D, or width, height and depth for 3D. Use positive integer literals
+//!   that fit in a `u32`, such as `4` or `4u`.
+//! - **`@texture_view(VIEW, NAME)`** lets a second variable, `VIEW`, use the
+//!   entire texture declared by `@texture` for `NAME`. Both see the same data.
+//! - **`@sampler(NAME, filter, edge)`** controls how the shader samples a texture.
+//!   Use `nearest` to pick one texel or `linear` to blend nearby values.
+//!   Outside the texture, `clamp_to_edge` uses the closest edge, `repeat` tiles
+//!   the texture and `mirror_repeat` flips every other tile. The same rule
+//!   applies along every axis.
+//!
+//! Here the setup step writes 0, 1, 2 and 3 through the storage texture
+//! `ramp_out`. The test samples the same data through `ramp`. Halfway between
+//! the middle two texels, the linear filter should return 1.5.
+//!
+//! ```wesl
+//! @group(1) @binding(0) var ramp_out: texture_storage_1d<rgba16float, write>;
+//! @group(1) @binding(1) var ramp: texture_1d<f32>;
+//! @group(1) @binding(2) var smooth_sampler: sampler;
+//!
+//! fn fill_ramp(@builtin(workgroup_id) id: vec3u) {
+//!     textureStore(ramp_out, id.x, vec4f(f32(id.x)));
+//! }
+//!
+//! @texture(ramp_out, rgba16float, 4)
+//! @texture_view(ramp, ramp_out)
+//! @sampler(smooth_sampler, linear, clamp_to_edge)
+//! @setup(fill_ramp, 4, 1, 1)
+//! @expects(true)
+//! fn test_halfway() -> bool {
+//!     return abs(textureSampleLevel(ramp, smooth_sampler, 0.5, 0.0).x - 1.5) < 0.01;
+//! }
+//! ```
+//!
+//! Allow a small tolerance when checking a linear blend because GPUs can
+//! round the weights differently.
+//!
+//! Choose a format that supports the operations your shader uses.
+//!
+//! - **Sampling** works with `rgba8unorm`, `rgba8snorm` and `rgba16float`. For
+//!   all other formats, use `textureLoad` with integer texel coordinates.
+//! - **Reading and writing through one variable** requires a storage texture
+//!   with `read_write` access and format `r32uint`, `r32sint` or `r32float`.
+//! - **Other supported formats** are `rgba8uint`, `rgba8sint`, `rgba16uint`,
+//!   `rgba16sint`, `rg32uint`, `rg32sint`, `rg32float`, `rgba32uint`, `rgba32sint`
+//!   and `rgba32float`.
+//!
+//! A storage texture declaration must match the format in `@texture` exactly.
+//! For a sampled texture, use `u32` for unsigned integers, `i32` for signed
+//! integers and `f32` for floating-point or normalized values. If a step uses
+//! a writable binding, use any other view of that texture in a separate step.
+//!
+//! Each texture has one resolution (mip level 0). Tests do not support texture
+//! arrays, cube maps, depth, multisampled or external textures, atomic texture
+//! access or comparison samplers.
 //!
 //! ### Dispatch grids
 //!
@@ -411,6 +473,7 @@ mod plan;
 mod report;
 mod suite;
 mod text;
+mod texture;
 
 pub use compile::{
     CompileError, CompiledModule, ModuleError, SourceLocation, UnresolvedOverride,

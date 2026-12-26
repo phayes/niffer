@@ -16,6 +16,7 @@ niffer test    # run every test on the GPU
 | [math/float](shaders/math/float.test.wesl) | Matrices, floating-point tolerances, and tests limited to one mode with `@if` |
 | [workgroup/scan](shaders/workgroup/scan.test.wesl) | Tests that run on every lane, workgroup memory, and the workgroup size override |
 | [storage/histogram](shaders/storage/histogram.test.wesl) | Storage buffers, buffer views, setup steps, and multiple workgroups |
+| [texture/blur](shaders/texture/blur.test.wesl) | 3D textures, storage textures, texture views, and samplers |
 
 [niffer.toml](niffer.toml) sets the library name `examples`, the workgroup
 sizes, and two modes. The `precise` and `fast` modes select between two

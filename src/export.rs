@@ -1,4 +1,7 @@
-use crate::{CompiledModule, Mode, PlannedTest, ScalarValue, TestPlan, plan::BufferInit};
+use crate::{
+    CompiledModule, Mode, PlannedTest, ScalarValue, TestPlan,
+    plan::{BufferInit, Resource},
+};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -56,9 +59,17 @@ pub struct ExportError {
 ///   never matches.
 /// - `buffers`: each `@buffer` allocation, with its size in `words` and the
 ///   repeated `fill` value or the complete `data` array, in declaration order.
-/// - `bindings`: the `@group(1)` bindings the test entry point uses, each with
-///   the index in `buffers` of the allocation bound there. Views of one
-///   allocation share its index.
+/// - `textures` gives the `format` and `size` of each texture. The size lists
+///   width, height and depth in texels, omitting unused axes. Create a 1D,
+///   2D or 3D texture according to the length of this list. Use one mip level,
+///   allow both texture and storage bindings, and initialize every texel to zero
+///   before setup.
+/// - `samplers` uses WebGPU names for both settings. Apply `filter` to both
+///   magnification and minification and `address_mode` to every axis.
+/// - `bindings` maps each group 1 binding used by the test to a resource.
+///   The `buffer`, `texture` or `sampler` field gives a zero-based index into
+///   the corresponding list. Reuse the same allocation for all views of a
+///   buffer or texture.
 /// - `setup`: the setup entry points, in the order to dispatch them before the
 ///   test, each with its own `dispatch` and `bindings`. Every dispatch uses the test's
 ///   workgroup size and the same allocations, so a later step sees what an
@@ -130,6 +141,8 @@ struct TestManifest<'a> {
     results: ResultsManifest,
     expected: Vec<ExpectedWord>,
     buffers: Vec<BufferManifest<'a>>,
+    textures: Vec<TextureManifest<'a>>,
+    samplers: Vec<SamplerManifest>,
     bindings: Vec<BindingManifest>,
     setup: Vec<StepManifest<'a>>,
 }
@@ -156,10 +169,33 @@ enum BufferManifest<'a> {
 }
 
 #[derive(Serialize)]
+struct TextureManifest<'a> {
+    format: &'static str,
+    size: &'a [u32],
+}
+
+#[derive(Serialize)]
+struct SamplerManifest {
+    filter: &'static str,
+    address_mode: &'static str,
+}
+
+#[derive(Serialize)]
 struct BindingManifest {
     group: u32,
     binding: u32,
-    buffer: usize,
+    #[serde(flatten)]
+    resource: ResourceManifest,
+}
+
+// A binding stores its index under the resource type, so `"texture": 0`
+// selects the first entry in `textures`.
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ResourceManifest {
+    Buffer(usize),
+    Texture(usize),
+    Sampler(usize),
 }
 
 #[derive(Serialize)]
@@ -171,13 +207,17 @@ struct StepManifest<'a> {
 
 impl<'a> TestManifest<'a> {
     fn new(test: &'a PlannedTest) -> Self {
-        let bindings = |pairs: &[(u32, usize)]| {
+        let bindings = |pairs: &[(u32, Resource)]| {
             pairs
                 .iter()
-                .map(|&(binding, buffer)| BindingManifest {
+                .map(|&(binding, resource)| BindingManifest {
                     group: 1,
                     binding,
-                    buffer,
+                    resource: match resource {
+                        Resource::Buffer(index) => ResourceManifest::Buffer(index),
+                        Resource::Texture(index) => ResourceManifest::Texture(index),
+                        Resource::Sampler(index) => ResourceManifest::Sampler(index),
+                    },
                 })
                 .collect()
         };
@@ -212,6 +252,22 @@ impl<'a> TestManifest<'a> {
                         words: buffer.words,
                         data,
                     },
+                })
+                .collect(),
+            textures: test
+                .textures
+                .iter()
+                .map(|texture| TextureManifest {
+                    format: texture.format.name,
+                    size: &texture.size,
+                })
+                .collect(),
+            samplers: test
+                .samplers
+                .iter()
+                .map(|sampler| SamplerManifest {
+                    filter: sampler.filter_name(),
+                    address_mode: sampler.address_name(),
                 })
                 .collect(),
             bindings: bindings(&test.bindings),

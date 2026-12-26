@@ -1,7 +1,8 @@
 use crate::{
     CompileOptions, CompiledSuite, Configuration, Mode, OverrideRef, PlannedTest, ScalarValue,
     TestId, TestInput, TestPlan, Value, ValueShape, expectation,
-    plan::{BufferInit, Step, TestBuffer},
+    plan::{BufferInit, Resource, Step, TestBuffer},
+    texture::{self, TestSampler, TestTexture, TexelFormat, TextureBinding},
 };
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
@@ -886,11 +887,8 @@ struct Case {
     // Values from the test's `@pipeline_override` attributes, keyed as in
     // `PlannedTest::constants`.
     overrides: Vec<(String, f64)>,
-    // Buffers from the test's `@buffer` attributes, in declaration order.
-    buffers: Vec<TestBuffer>,
-    // Index into `buffers` for each `@group(1)` binding the test gives a
-    // buffer, through `@buffer` or `@buffer_view`.
-    assigned: BTreeMap<u32, usize>,
+    // Resources shared by this test and its setup steps, with their binding numbers.
+    assigned: Assigned,
     // The test's `@setup` functions and their arguments, in the order they run.
     setup: Vec<Setup>,
 }
@@ -906,22 +904,28 @@ const PIPELINE_OVERRIDE: &str = "pipeline_override";
 // Test storage and dispatch attributes.
 const BUFFER: &str = "buffer";
 const BUFFER_VIEW: &str = "buffer_view";
+const TEXTURE: &str = "texture";
+const TEXTURE_VIEW: &str = "texture_view";
+const SAMPLER: &str = "sampler";
 const SETUP: &str = "setup";
 const DISPATCH: &str = "dispatch";
 // Every attribute the harness reads and removes before validation.
-const TEST_ATTRIBUTES: [&str; 6] = [
+const TEST_ATTRIBUTES: [&str; 9] = [
     "expects",
     PIPELINE_OVERRIDE,
     BUFFER,
     BUFFER_VIEW,
+    TEXTURE,
+    TEXTURE_VIEW,
+    SAMPLER,
     SETUP,
     DISPATCH,
 ];
-// The bind group test storage variables use; group 0 belongs to the harness.
+// Test shaders use group 1 for resources. The harness reserves group 0 for results.
 pub(super) const TEST_GROUP: u32 = 1;
 
-// Buffer requirements and setup functions declared by a test's attributes.
-// Each list preserves source order and records attribute positions for errors.
+// Collect each test's attributes in source order. Keep their locations so
+// errors can point to the declaration that needs fixing.
 #[derive(Default)]
 struct Resources {
     // Each allocation, its variable name and the attribute's source span.
@@ -929,6 +933,11 @@ struct Resources {
     // Each `@buffer_view`: view variable name, the `@buffer` variable whose
     // memory it shares, and attribute position in the original source.
     views: Vec<(String, String, Span)>,
+    // Each `@texture` gives a variable name, format and size. Each view names
+    // the new variable first and the variable with the original `@texture` second.
+    textures: Vec<(String, TestTexture, Span)>,
+    texture_views: Vec<(String, String, Span)>,
+    samplers: Vec<(String, TestSampler, Span)>,
     // Setup functions and their independent grids, in execution order.
     setup: Vec<(String, [u32; 3], Span)>,
     dispatch: Option<[u32; 3]>,
@@ -974,6 +983,36 @@ impl Resources {
                     "expected two arguments: a storage variable and the variable whose buffer it shares"
                 )
             }
+            (TEXTURE, [variable, format, size @ ..]) if (1..=3).contains(&size.len()) => {
+                self.textures.push((
+                    identifier(variable, "a texture variable")?,
+                    test_texture(format, size)?,
+                    span,
+                ));
+            }
+            (TEXTURE, _) => {
+                bail!("expected a texture variable, a format and one to three sizes")
+            }
+            (TEXTURE_VIEW, [view, variable]) => self.texture_views.push((
+                identifier(view, "a texture variable")?,
+                identifier(variable, "a texture variable with a @texture")?,
+                span,
+            )),
+            (TEXTURE_VIEW, _) => {
+                bail!(
+                    "expected two arguments: a texture variable and the variable whose texture it shares"
+                )
+            }
+            (SAMPLER, [variable, filter, address]) => {
+                let filter = identifier(filter, "a filter")?;
+                let address = identifier(address, "an edge rule")?;
+                let sampler = TestSampler::from_names(&filter, &address).context(
+                    "expected nearest or linear, then clamp_to_edge, repeat or mirror_repeat",
+                )?;
+                self.samplers
+                    .push((identifier(variable, "a sampler variable")?, sampler, span));
+            }
+            (SAMPLER, _) => bail!("expected a sampler variable, a filter and an edge rule"),
             (SETUP, [function, dimensions @ ..]) => {
                 let grid = if dimensions.is_empty() {
                     [1; 3]
@@ -1033,6 +1072,31 @@ fn buffer_data(expr: &ExpressionNode, fixtures: &crate::Fixtures) -> Result<Test
     })
 }
 
+// Read one positive size per axis. The shader variables determine later
+// whether the GPU needs to support sampling, storage access or both.
+fn test_texture(format: &ExpressionNode, size: &[ExpressionNode]) -> Result<TestTexture> {
+    let name = identifier(format, "a texture format")?;
+    let format = TexelFormat::from_name(&name).with_context(|| {
+        format!(
+            "unsupported format `{name}`; use one of {}",
+            TexelFormat::names()
+        )
+    })?;
+    let size = size
+        .iter()
+        .map(|axis| {
+            let texels = u32_literal(axis).context("texture sizes must be u32 literals")?;
+            ensure!(texels != 0, "texture sizes must be positive");
+            Ok(texels)
+        })
+        .collect::<Result<_>>()?;
+    Ok(TestTexture {
+        format,
+        size,
+        usage: wgpu::TextureUsages::empty(),
+    })
+}
+
 // Empty grids would silently skip the test or one of its setup steps.
 fn dispatch_grid(args: &[ExpressionNode]) -> Result<[u32; 3]> {
     let [x, y, z] = args else {
@@ -1072,10 +1136,38 @@ fn u32_literal(argument: &ExpressionNode) -> Result<u32> {
     }
 }
 
-// A binding's element width matters even for views of a scalar allocation.
-struct StorageBinding {
+// A shader variable's binding number in group 1 and the resource type it expects.
+struct TestBinding {
     binding: u32,
-    words_per_element: u32,
+    kind: BindingKind,
+}
+
+enum BindingKind {
+    // Each view must fit a whole number of its own array elements in the buffer.
+    Storage { words_per_element: u32 },
+    Texture(TextureBinding),
+    Sampler,
+}
+
+// Determine which test attribute can supply this variable, or explain
+// why its type is unsupported.
+fn binding_kind(module: &naga::Module, variable: &naga::GlobalVariable) -> Result<BindingKind> {
+    match module.types[variable.ty].inner {
+        naga::TypeInner::Image {
+            dim,
+            arrayed,
+            class,
+        } => TextureBinding::new(dim, arrayed, class)
+            .map(BindingKind::Texture)
+            .map_err(anyhow::Error::msg),
+        naga::TypeInner::Sampler { comparison: false } => Ok(BindingKind::Sampler),
+        _ => element_words(module, variable)
+            .map(|words_per_element| BindingKind::Storage { words_per_element })
+            .context(
+                "test bindings must be storage buffers of runtime-sized arrays with a whole-word \
+                 stride, textures or samplers without comparison",
+            ),
+    }
 }
 
 fn element_words(module: &naga::Module, variable: &naga::GlobalVariable) -> Option<u32> {
@@ -1351,37 +1443,151 @@ fn arguments(module: &naga::Module, function: &naga::Function) -> Result<Vec<Arg
     Ok(inputs)
 }
 
-// Plans a test's buffers and assigns them to shader storage variables.
-// Returns buffer sizes and initializers, plus a map from binding numbers to
-// buffer indices. `storage` supplies each eligible variable's binding number.
-// Rejects unknown variables, empty buffers, repeated assignments, and views
-// without a matching `@buffer`. Calls `fail` with the offending attribute's
-// source span and an explanation. Does not allocate GPU memory.
-fn assign_buffers(
+// Resources matched to the shader variables for one test.
+#[derive(Default)]
+struct Assigned {
+    // Indices follow declaration order within each resource type.
+    buffers: Vec<TestBuffer>,
+    textures: Vec<TestTexture>,
+    samplers: Vec<TestSampler>,
+    // Views have distinct binding numbers but share a resource index.
+    bindings: BTreeMap<u32, Resource>,
+}
+
+// Match the names in test attributes to shader variables and check that
+// each binding gets at most one compatible resource. Report errors at the
+// attribute that caused them. GPU allocation happens when the test runs.
+fn assign_resources(
     declared: &Resources,
-    storage: &BTreeMap<String, StorageBinding>,
+    variables: &BTreeMap<String, TestBinding>,
     fail: impl Fn(Span, String) -> anyhow::Error,
-) -> Result<(Vec<TestBuffer>, BTreeMap<u32, usize>)> {
-    let binding_of = |variable: &str, words: u32, span: Span| {
-        let entry = storage.get(variable).ok_or_else(|| {
-            fail(
-                span,
-                format!("`{variable}` is not a @group({TEST_GROUP}) storage variable"),
-            )
-        })?;
-        if !words.is_multiple_of(entry.words_per_element) {
+) -> Result<Assigned> {
+    let (buffers, mut assigned) = assign_buffers(declared, variables, &fail)?;
+    let textures = assign_textures(declared, variables, &mut assigned, &fail)?;
+
+    // Samplers with identical settings still get separate bindings.
+    let mut samplers = Vec::new();
+    for (variable, sampler, span) in &declared.samplers {
+        let binding = match variables.get(variable) {
+            Some(TestBinding {
+                binding,
+                kind: BindingKind::Sampler,
+            }) => *binding,
+            _ => {
+                return Err(fail(
+                    *span,
+                    format!("`{variable}` is not a @group({TEST_GROUP}) sampler variable"),
+                ));
+            }
+        };
+        if assigned
+            .insert(binding, Resource::Sampler(samplers.len()))
+            .is_some()
+        {
             return Err(fail(
-                span,
-                format!(
-                    "`{variable}` needs a multiple of {} words, got {words}",
-                    entry.words_per_element
-                ),
+                *span,
+                format!("`{variable}` is given a sampler twice"),
             ));
         }
-        Ok(entry.binding)
+        samplers.push(*sampler);
+    }
+    Ok(Assigned {
+        buffers,
+        textures,
+        samplers,
+        bindings: assigned,
+    })
+}
+
+// Match textures and views to their bindings and collect all the GPU
+// usage flags needed to create each texture.
+fn assign_textures(
+    declared: &Resources,
+    variables: &BTreeMap<String, TestBinding>,
+    assigned: &mut BTreeMap<u32, Resource>,
+    fail: &impl Fn(Span, String) -> anyhow::Error,
+) -> Result<Vec<TestTexture>> {
+    let mut textures: Vec<TestTexture> = Vec::new();
+
+    // Apply the same type checks to the original variable and each view.
+    let mut bind = |textures: &mut [TestTexture], variable: &str, index: usize, span: Span| {
+        let Some(TestBinding {
+            binding,
+            kind: BindingKind::Texture(kind),
+        }) = variables.get(variable)
+        else {
+            return Err(fail(
+                span,
+                format!("`{variable}` is not a @group({TEST_GROUP}) texture variable"),
+            ));
+        };
+        let texture = &mut textures[index];
+        texture.usage |= kind
+            .accept(texture)
+            .map_err(|reason| fail(span, format!("`{variable}` {reason}")))?;
+        if assigned
+            .insert(*binding, Resource::Texture(index))
+            .is_some()
+        {
+            return Err(fail(span, format!("`{variable}` is given a texture twice")));
+        }
+        Ok(())
     };
 
-    // Plan a separate buffer for each `@buffer` variable.
+    // Resolve all `@texture` declarations first so views can refer to later declarations.
+    for (variable, texture, span) in &declared.textures {
+        textures.push(texture.clone());
+        let index = textures.len() - 1;
+        bind(&mut textures, variable, index, *span)?;
+    }
+
+    // Reuse the original texture's index so both variables see the same data.
+    for (view, variable, span) in &declared.texture_views {
+        let source = declared
+            .textures
+            .iter()
+            .position(|(name, ..)| name == variable)
+            .ok_or_else(|| {
+                fail(
+                    *span,
+                    format!(
+                        "@{TEXTURE_VIEW}({view}, {variable}): `{variable}` has no @{TEXTURE} in this test"
+                    ),
+                )
+            })?;
+        bind(&mut textures, view, source, *span)?;
+    }
+    Ok(textures)
+}
+
+// Match storage variables to buffers and check that each array fits
+// without a partial element at the end.
+fn assign_buffers(
+    declared: &Resources,
+    variables: &BTreeMap<String, TestBinding>,
+    fail: &impl Fn(Span, String) -> anyhow::Error,
+) -> Result<(Vec<TestBuffer>, BTreeMap<u32, Resource>)> {
+    let binding_of = |variable: &str, words: u32, span: Span| {
+        let Some(TestBinding {
+            binding,
+            kind: BindingKind::Storage { words_per_element },
+        }) = variables.get(variable)
+        else {
+            return Err(fail(
+                span,
+                format!("`{variable}` is not a @group({TEST_GROUP}) storage variable"),
+            ));
+        };
+        if !words.is_multiple_of(*words_per_element) {
+            return Err(fail(
+                span,
+                format!("`{variable}` needs a multiple of {words_per_element} words, got {words}"),
+            ));
+        }
+        Ok(*binding)
+    };
+
+    // Assign each `@buffer` its own index before resolving views.
     let mut buffers = Vec::new();
     let mut assigned = BTreeMap::new();
     for (variable, buffer, span) in &declared.buffers {
@@ -1392,7 +1598,10 @@ fn assign_buffers(
             ));
         }
         if assigned
-            .insert(binding_of(variable, buffer.words, *span)?, buffers.len())
+            .insert(
+                binding_of(variable, buffer.words, *span)?,
+                Resource::Buffer(buffers.len()),
+            )
             .is_some()
         {
             return Err(fail(*span, format!("`{variable}` is given a buffer twice")));
@@ -1400,7 +1609,7 @@ fn assign_buffers(
         buffers.push(buffer.clone());
     }
 
-    // A `@buffer_view` shares its named `@buffer`'s memory.
+    // Check the shared buffer's size against the view's element type too.
     for (view, variable, span) in &declared.views {
         let source = declared
             .buffers
@@ -1415,7 +1624,10 @@ fn assign_buffers(
                 )
             })?;
         if assigned
-            .insert(binding_of(view, buffers[source].words, *span)?, source)
+            .insert(
+                binding_of(view, buffers[source].words, *span)?,
+                Resource::Buffer(source),
+            )
             .is_some()
         {
             return Err(fail(*span, format!("`{view}` is given a buffer twice")));
@@ -1579,7 +1791,7 @@ fn annotate(linked_module: &mut Linked, options: &CompileOptions) -> Result<Anno
                             span,
                         });
                     }
-                    BUFFER | BUFFER_VIEW | SETUP | DISPATCH => {
+                    BUFFER | BUFFER_VIEW | TEXTURE | TEXTURE_VIEW | SAMPLER | SETUP | DISPATCH => {
                         resources
                             .entry(name.clone())
                             .or_default()
@@ -1674,10 +1886,9 @@ fn plan_module(
     let roots = &linked_module.roots;
     let sources = &linked_module.sources;
 
-    // Find the test storage variables. Group 0 belongs to the harness's
-    // results, and each variable needs its own binding. Use `@buffer_view`
-    // to express two views of one buffer.
-    let mut storage = BTreeMap::new();
+    // Each group 1 variable needs a unique binding number. Tests can still
+    // share data between bindings with `@buffer_view` or `@texture_view`.
+    let mut variables = BTreeMap::new();
     let mut bindings = BTreeSet::new();
     for (_, variable) in module.global_variables.iter() {
         let Some(binding) = &variable.binding else {
@@ -1686,22 +1897,21 @@ fn plan_module(
         let name = variable.name.clone().unwrap_or_default();
         ensure!(
             binding.group == TEST_GROUP,
-            "`{name}`: test storage variables must use @group({TEST_GROUP}); group {} belongs to the test harness",
+            "`{name}`: test variables must use @group({TEST_GROUP}); group {} belongs to the test harness",
             binding.group
         );
-        let words_per_element = element_words(&module, variable).with_context(|| format!(
-            "`{name}`: test bindings must be storage buffers of runtime-sized arrays with a whole-word stride"
-        ))?;
+        let kind = binding_kind(&module, variable)
+            .map_err(|error| anyhow::anyhow!("`{name}`: {error}"))?;
         ensure!(
             bindings.insert(binding.binding),
-            "`{name}`: @binding({}) is used twice; give each view of a buffer its own binding and use @{BUFFER_VIEW}",
+            "`{name}`: @binding({}) is used twice; give each view its own binding and use @{BUFFER_VIEW} or @{TEXTURE_VIEW}",
             binding.binding
         );
-        storage.insert(
+        variables.insert(
             name,
-            StorageBinding {
+            TestBinding {
                 binding: binding.binding,
-                words_per_element,
+                kind,
             },
         );
     }
@@ -1757,8 +1967,8 @@ fn plan_module(
             .collect::<Result<_>>()?;
         let empty = Resources::default();
         let declared = resources.get(name).unwrap_or(&empty);
-        let (buffers, assigned) = assign_buffers(declared, &storage, |span, message| {
-            sources.attribute_error(name, span, format!("invalid storage buffers: {message}"))
+        let assigned = assign_resources(declared, &variables, |span, message| {
+            sources.attribute_error(name, span, format!("invalid test resources: {message}"))
         })?;
         let setup = declared
             .setup
@@ -1785,7 +1995,6 @@ fn plan_module(
             dispatch: declared.dispatch.unwrap_or([1; 3]),
             expected,
             overrides,
-            buffers,
             assigned,
             setup,
         });
@@ -1899,7 +2108,9 @@ fn plan_module(
                 entry_point: entry.entry_point.clone(),
                 constants: test_constants,
                 lanes_key: lanes_key.clone(),
-                buffers: case.buffers.clone(),
+                buffers: case.assigned.buffers.clone(),
+                textures: case.assigned.textures.clone(),
+                samplers: case.assigned.samplers.clone(),
                 setup,
                 bindings,
             });
@@ -1908,18 +2119,16 @@ fn plan_module(
     Ok(tests)
 }
 
-// Specializes `module` for `entry_point` with the override `values`. Returns
-// the test storage bindings the entry point uses, each paired with its buffer
-// from `assigned`, and the workgroup storage it uses in bytes. Fails if an
-// override has no value or the entry point uses a storage variable the test
-// gives no buffer.
+// Apply the overrides for one entry point, then return its group 1 bindings
+// and workgroup memory requirement in bytes. Check for missing overrides,
+// missing resources, conflicting views and unsupported sampler formats.
 fn specialize(
     module: &naga::Module,
     info: &naga::valid::ModuleInfo,
     entry_point: &str,
     values: &naga::back::PipelineConstants,
-    assigned: &BTreeMap<u32, usize>,
-) -> Result<(Vec<(u32, usize)>, u64)> {
+    assigned: &Assigned,
+) -> Result<(Vec<(u32, Resource)>, u64)> {
     let (specialized, specialized_info) = naga::back::pipeline_constants::process_overrides(
         module,
         info,
@@ -1948,32 +2157,64 @@ fn specialize(
             .filter(|(handle, _)| !usage[*handle].is_empty())
     };
 
-    // Map each storage variable the entry point uses to its buffer. The
-    // harness's own results variable is in another group. WebGPU rejects a
-    // dispatch that binds one buffer both read-write and read-only, so report
-    // that here, naming the variables.
+    // Check only the bindings used in this dispatch. A buffer can change from
+    // read-write to read-only between steps. A writable texture can likewise
+    // be sampled through another view in a later step.
     let mut bindings = Vec::new();
-    let mut seen: BTreeMap<usize, (bool, &str)> = BTreeMap::new();
+    let mut seen: BTreeMap<Resource, (bool, &str)> = BTreeMap::new();
     for (_, variable) in used() {
         let Some(binding) = variable.binding.as_ref().filter(|b| b.group == TEST_GROUP) else {
             continue;
         };
         let name = variable.name.as_deref().unwrap_or_default();
-        let buffer = *assigned.get(&binding.binding).with_context(|| {
-            format!("uses `{name}`, but the test gives it no @{BUFFER} or @{BUFFER_VIEW}")
+        let inner = &specialized.types[variable.ty].inner;
+        let resource = *assigned.bindings.get(&binding.binding).with_context(|| {
+            let attributes = match inner {
+                naga::TypeInner::Image { .. } => format!("@{TEXTURE} or @{TEXTURE_VIEW}"),
+                naga::TypeInner::Sampler { .. } => format!("@{SAMPLER}"),
+                _ => format!("@{BUFFER} or @{BUFFER_VIEW}"),
+            };
+            format!("uses `{name}`, but the test gives it no {attributes}")
         })?;
-        let writable = matches!(
-            variable.space,
-            naga::AddressSpace::Storage { access } if access.contains(naga::StorageAccess::STORE)
-        );
-        if let Some((other_writable, other)) = seen.insert(buffer, (writable, name)) {
+        let access = match (variable.space, inner) {
+            (naga::AddressSpace::Storage { access }, _) => access,
+            (_, naga::TypeInner::Image { class, .. }) => texture::access(*class),
+            _ => naga::StorageAccess::LOAD,
+        };
+        let writable = access.contains(naga::StorageAccess::STORE);
+        if let Some((other_writable, other)) = seen.insert(resource, (writable, name)) {
             ensure!(
-                other_writable == writable,
+                matches!(resource, Resource::Texture(_)) || other_writable == writable,
                 "uses one buffer through both `{other}` and `{name}`, one read-write and one \
                  read-only, which WebGPU does not allow in one dispatch; use them in separate steps"
             );
+            ensure!(
+                !matches!(resource, Resource::Texture(_)) || !(other_writable || writable),
+                "uses one texture through both `{other}` and `{name}` while writing it, which \
+                 WebGPU does not allow in one dispatch; use them in separate steps"
+            );
         }
-        bindings.push((binding.binding, buffer));
+        bindings.push((binding.binding, resource));
+    }
+
+    // Even a nearest sampler requires a filterable format in niffer.
+    // A direct `textureLoad` needs no sampler.
+    for key in &usage.sampling_set {
+        let variable = &specialized.global_variables[key.image];
+        let Some(Resource::Texture(index)) = variable
+            .binding
+            .as_ref()
+            .and_then(|binding| assigned.bindings.get(&binding.binding))
+        else {
+            continue;
+        };
+        let format = assigned.textures[*index].format;
+        ensure!(
+            format.is_filterable(),
+            "samples `{}`, but core WebGPU cannot use {} with a sampler; read it with textureLoad",
+            variable.name.as_deref().unwrap_or_default(),
+            format.name
+        );
     }
 
     // WebGPU accounts for each workgroup variable rounded up to 16 bytes.

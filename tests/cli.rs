@@ -476,6 +476,8 @@ fn check_and_export_include_array_tests_and_setup_entry_points() {
             "results": { "group": 0, "binding": 0, "words_per_lane": 5 },
             "expected": expected,
             "buffers": [{ "words": 5, "fill": 99 }],
+            "textures": [],
+            "samplers": [],
             "bindings": [binding(1)],
             "setup": [
                 { "entry_point": "niffer_test_harness_setup_0_0", "dispatch": [1, 1, 1], "bindings": [binding(0)] },
@@ -558,7 +560,7 @@ fn example_project_compiles_and_passes() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(
         stdout(&output),
-        "Compiled 85 test/configuration(s) in 2 mode(s).\n"
+        "Compiled 91 test/configuration(s) in 2 mode(s).\n"
     );
 
     // Attempt both modes on the GPU, including optional sizes when supported.
@@ -567,11 +569,11 @@ fn example_project_compiles_and_passes() {
     assert!(output.status.success(), "{}", stdout(&output));
     let text = stdout(&output);
     assert!(
-        text.contains("43 passed, 0 failed, 0 errored, 0 skipped."),
+        text.contains("46 passed, 0 failed, 0 errored, 0 skipped."),
         "{text}"
     );
     assert!(
-        text.contains("42 passed, 0 failed, 0 errored, 0 skipped."),
+        text.contains("45 passed, 0 failed, 0 errored, 0 skipped."),
         "{text}"
     );
 }

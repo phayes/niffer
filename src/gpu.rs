@@ -1,6 +1,7 @@
 use crate::{
     PlannedTest, SkipReason, Status, TestOutcome, TestPlan, TestReport,
-    plan::{BufferInit, TestBuffer},
+    plan::{BufferInit, Resource, TestBuffer},
+    texture::{TestSampler, TestTexture},
 };
 use anyhow::{Result, bail};
 use rayon::prelude::*;
@@ -60,6 +61,14 @@ pub enum LimitError {
     StorageBuffer {
         /// Required storage buffer size, in bytes.
         bytes: u64,
+    },
+    /// The requested width, height or depth exceeds the device limit for this texture.
+    #[error("test texture size {size:?} exceeds the device limit of {supported} texels per axis")]
+    TextureSize {
+        /// Requested width, height and depth in texels, omitting unused dimensions.
+        size: Vec<u32>,
+        /// Maximum texels per axis for this kind of texture (1D, 2D or 3D).
+        supported: u32,
     },
 }
 
@@ -394,17 +403,30 @@ impl Runner {
             bail!("GPU rejected the test harness: {error}");
         }
 
-        // Create the test's storage buffers, each with its own initial contents.
+        // Create resources once per run so the test sees what its setup steps write.
+        // Catch failed allocations too, so one oversized test can't stop the others.
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let storage: Vec<_> = test
-            .buffers
-            .iter()
-            .map(|buffer| self.filled_buffer(buffer))
-            .collect::<Result<_>>()?;
+        let memory_scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let resources = TestResources {
+            buffers: test
+                .buffers
+                .iter()
+                .map(|buffer| self.filled_buffer(buffer))
+                .collect::<Result<_>>()?,
+            textures: test
+                .textures
+                .iter()
+                .map(|texture| self.zeroed_texture(texture))
+                .collect(),
+            samplers: test
+                .samplers
+                .iter()
+                .map(|sampler| self.sampler(sampler))
+                .collect(),
+        };
 
-        // Bind each setup step's storage buffers. A step that uses them still
-        // has a group 0 in its layout, with no bindings, which needs an empty
-        // bind group.
+        // Setup steps write no results. When a step uses group 1, its pipeline
+        // still needs an empty group 0 in the slot reserved for results.
         let mut steps: Vec<_> = setup
             .into_iter()
             .zip(&test.setup)
@@ -414,7 +436,7 @@ impl Runner {
                 } else {
                     vec![
                         self.bind_group(&pipeline, 0, &[]),
-                        self.storage_bind_group(&pipeline, &step.bindings, &storage),
+                        self.resource_bind_group(&pipeline, &step.bindings, &resources),
                     ]
                 };
                 PreparedStep {
@@ -425,8 +447,8 @@ impl Runner {
             })
             .collect();
 
-        // Allocate GPU results and a buffer readable by the CPU, then bind
-        // the results, and any storage buffers, to the validated pipeline.
+        // The shader writes results to group 0. A separate buffer lets the CPU
+        // read them back. Group 1 holds the resources the test uses.
         let results = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size,
@@ -441,9 +463,14 @@ impl Runner {
         });
         let mut groups = vec![self.bind_group(&pipeline, 0, &[results.as_entire_binding()])];
         if !test.bindings.is_empty() {
-            groups.push(self.storage_bind_group(&pipeline, &test.bindings, &storage));
+            groups.push(self.resource_bind_group(&pipeline, &test.bindings, &resources));
         }
-        if let Some(error) = pop_error(scope) {
+        let out_of_memory = pop_error(memory_scope);
+        let rejected = pop_error(scope);
+        if let Some(error) = out_of_memory {
+            bail!("the GPU ran out of memory for the test's buffers and textures: {error}");
+        }
+        if let Some(error) = rejected {
             bail!("GPU rejected the test harness: {error}");
         }
         steps.push(PreparedStep {
@@ -486,6 +513,35 @@ impl Runner {
         Ok(created)
     }
 
+    // Return a view of the entire new texture. Each texel reads as zero
+    // until a setup step or the test writes to it.
+    fn zeroed_texture(&self, texture: &TestTexture) -> wgpu::TextureView {
+        self.device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: texture.extent(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: texture.dimension(),
+                format: texture.format.wgpu,
+                usage: texture.usage,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+            .create_view(&Default::default())
+    }
+
+    fn sampler(&self, sampler: &TestSampler) -> wgpu::Sampler {
+        self.device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: sampler.address,
+            address_mode_v: sampler.address,
+            address_mode_w: sampler.address,
+            mag_filter: sampler.filter,
+            min_filter: sampler.filter,
+            ..Default::default()
+        })
+    }
+
     // Creates a bind group for `group` of `pipeline`'s automatic layout, with
     // `resources` at bindings 0, 1, and so on.
     fn bind_group(
@@ -509,19 +565,25 @@ impl Runner {
         })
     }
 
-    // Creates the test storage bind group for `pipeline`: each binding in
-    // `bindings` gets the buffer in `storage` at its paired index.
-    fn storage_bind_group(
+    // Build group 1 for one dispatch. Look up each resource by its index
+    // and bind it at the number declared in the shader.
+    fn resource_bind_group(
         &self,
         pipeline: &wgpu::ComputePipeline,
-        bindings: &[(u32, usize)],
-        storage: &[wgpu::Buffer],
+        bindings: &[(u32, Resource)],
+        resources: &TestResources,
     ) -> wgpu::BindGroup {
         let entries: Vec<_> = bindings
             .iter()
-            .map(|&(binding, buffer)| wgpu::BindGroupEntry {
+            .map(|&(binding, resource)| wgpu::BindGroupEntry {
                 binding,
-                resource: storage[buffer].as_entire_binding(),
+                resource: match resource {
+                    Resource::Buffer(i) => resources.buffers[i].as_entire_binding(),
+                    Resource::Texture(i) => {
+                        wgpu::BindingResource::TextureView(&resources.textures[i])
+                    }
+                    Resource::Sampler(i) => wgpu::BindingResource::Sampler(&resources.samplers[i]),
+                },
             })
             .collect();
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -626,6 +688,14 @@ struct Prepared {
     size: u64,
 }
 
+// One set of GPU resources per test run. Setup steps and the test use the
+// same indices so that writes remain visible across steps.
+struct TestResources {
+    buffers: Vec<wgpu::Buffer>,
+    textures: Vec<wgpu::TextureView>,
+    samplers: Vec<wgpu::Sampler>,
+}
+
 struct PreparedStep {
     pipeline: wgpu::ComputePipeline,
     groups: Vec<wgpu::BindGroup>,
@@ -706,14 +776,27 @@ fn check_test_limits(test: &PlannedTest, limits: &wgpu::Limits) -> Result<(), Li
     if !fits_buffer(bytes) {
         return Err(LimitError::ResultBuffer { bytes });
     }
-    match test
+    if let Some(bytes) = test
         .storage_buffer_bytes()
         .into_iter()
         .find(|&bytes| !fits_buffer(bytes))
     {
-        Some(bytes) => Err(LimitError::StorageBuffer { bytes }),
-        None => Ok(()),
+        return Err(LimitError::StorageBuffer { bytes });
     }
+    for texture in &test.textures {
+        let supported = match texture.dimension() {
+            wgpu::TextureDimension::D1 => limits.max_texture_dimension_1d,
+            wgpu::TextureDimension::D2 => limits.max_texture_dimension_2d,
+            wgpu::TextureDimension::D3 => limits.max_texture_dimension_3d,
+        };
+        if texture.size.iter().any(|&texels| texels > supported) {
+            return Err(LimitError::TextureSize {
+                size: texture.size.clone(),
+                supported,
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -870,6 +953,39 @@ mod tests {
                     "SUBGROUP".into()
                 )))
             );
+        }
+    }
+
+    #[test]
+    fn texture_sizes_are_checked_against_their_own_dimension_limit() {
+        let mut test = resource_test();
+        let limits = wgpu::Limits {
+            max_compute_invocations_per_workgroup: 257,
+            max_compute_workgroup_size_x: 257,
+            max_texture_dimension_1d: 10,
+            max_texture_dimension_2d: 20,
+            max_texture_dimension_3d: 5,
+            ..Default::default()
+        };
+        for (largest, supported) in [(vec![10], 10), (vec![1, 20], 20), (vec![1, 1, 5], 5)] {
+            // Check the last axis at the limit and again one texel over it.
+            let mut size = largest.clone();
+            for extra in [0, 1] {
+                *size.last_mut().unwrap() += extra;
+                test.textures = vec![TestTexture {
+                    format: crate::texture::TexelFormat::from_name("r32float").unwrap(),
+                    size: size.clone(),
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                }];
+                let expected = match extra {
+                    0 => Ok(()),
+                    _ => Err(LimitError::TextureSize {
+                        size: size.clone(),
+                        supported,
+                    }),
+                };
+                assert_eq!(check_test_limits(&test, &limits), expected);
+            }
         }
     }
 

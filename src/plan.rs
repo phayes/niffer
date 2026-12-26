@@ -1,4 +1,7 @@
-use crate::Value;
+use crate::{
+    Value,
+    texture::{TestSampler, TestTexture},
+};
 use std::sync::Arc;
 
 /// Identifies a test function and the configuration used to run it.
@@ -37,8 +40,21 @@ pub struct PlannedTest {
     pub(crate) buffers: Vec<TestBuffer>,
     // Setup dispatches in execution order.
     pub(crate) setup: Vec<Step>,
-    // Group 1 bindings paired with indices into `buffers`.
-    pub(crate) bindings: Vec<(u32, usize)>,
+    // Textures start at zero before the first setup step of each run.
+    pub(crate) textures: Vec<TestTexture>,
+    pub(crate) samplers: Vec<TestSampler>,
+    // Group 1 binding numbers and resources used by the test entry point.
+    // Each setup step has its own list.
+    pub(crate) bindings: Vec<(u32, Resource)>,
+}
+
+// Selects an entry in `PlannedTest` by resource type and zero-based index.
+// Two bindings with the same `Resource` share the same GPU object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Resource {
+    Buffer(usize),
+    Texture(usize),
+    Sampler(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -57,7 +73,7 @@ pub(crate) enum BufferInit {
 pub(crate) struct Step {
     pub(crate) dispatch: [u32; 3],
     pub(crate) entry_point: String,
-    pub(crate) bindings: Vec<(u32, usize)>,
+    pub(crate) bindings: Vec<(u32, Resource)>,
 }
 
 impl PlannedTest {
