@@ -17,7 +17,7 @@ clap = { version = "4.6", features = ["derive"] }
 # adds WGSL's `unrestricted_pointer_parameters`. Both are pinned to the same
 # commit of our fork so only one copy of naga is built; projects that use niffer
 # alongside their own wgpu should depend on this same commit.
-naga ={ git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651", features = ["wgsl-in"] }
+naga ={ git = "https://github.com/phayes/wgpu", rev = "c8c8c36d8dc91df9a149e4778aeb366e16d62b3c", features = ["wgsl-in"] }
 pollster = "1.0"
 rayon = "1.12.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -28,7 +28,7 @@ walkdir = "2.5"
 # Enable `naga-ext` so WESL can link shaders that use wgpu's ray query
 # types and functions before Naga checks the resulting WGSL.
 wesl = { version = "=0.6.0", features = ["naga-ext"] }
-wgpu = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }
+wgpu = { git = "https://github.com/phayes/wgpu", rev = "c8c8c36d8dc91df9a149e4778aeb366e16d62b3c" }
 
 [dev-dependencies]
 tempfile = "3.27"
