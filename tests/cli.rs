@@ -738,3 +738,68 @@ fn test_read() -> f32 { return points[1].p.z; }
     edit(dir, file, "8u", "6u");
     assert!(!niffer(dir, &["check"]).status.success());
 }
+
+#[test]
+fn storage_structs_can_end_in_an_array() {
+    // The count and its padding take 4 words. The remaining 8 words hold two 4-word points.
+    let project = fixture();
+    let dir = project.path();
+    let file = "shaders/list.test.wesl";
+    fs::write(
+        dir.join(file),
+        r#"
+struct Point { p: vec3f, }
+struct List { count: u32, points: array<Point>, }
+@group(1) @binding(0) var<storage, read> list: List;
+@buffer(list, 12u, 7u)
+@expects(vec2u(7u, 2u))
+fn test_read() -> vec2u { return vec2u(list.count, arrayLength(&list.points)); }
+"#,
+    )
+    .unwrap();
+    let output = niffer(dir, &["check"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    // Ten words leave room for one and a half points. Four words hold only the header.
+    for (from, to) in [("12u", "10u"), ("10u", "4u")] {
+        edit(dir, file, from, to);
+        let error = stderr(&niffer(dir, &["check"]));
+        assert!(
+            error.contains("`list` needs 4 words plus a multiple of 4"),
+            "{error}"
+        );
+    }
+
+    // A fixed-length array at the end of a struct does not qualify as a runtime-sized array.
+    edit(dir, file, "array<Point>", "array<Point, 2>");
+    assert!(stderr(&niffer(dir, &["check"])).contains("structs that end in such an array"));
+}
+
+#[test]
+fn storage_structs_include_their_padding() {
+    // The vector takes 4 words and the first array element takes 1. The vector also requires
+    // 4-word alignment, so padding brings the minimum buffer size up to 8 words.
+    let project = fixture();
+    let dir = project.path();
+    let file = "shaders/list.test.wesl";
+    fs::write(
+        dir.join(file),
+        r#"
+struct List { first: vec4u, rest: array<u32>, }
+@group(1) @binding(0) var<storage, read> list: List;
+@buffer(list, 8u, 7u)
+@expects(4u)
+fn test_length() -> u32 { return arrayLength(&list.rest); }
+"#,
+    )
+    .unwrap();
+    let output = niffer(dir, &["check"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    edit(dir, file, "8u", "7u");
+    let error = stderr(&niffer(dir, &["check"]));
+    assert!(error.contains("at least 8"), "{error}");
+    edit(dir, file, "@buffer(list, 7u", "@buffer(list, 9u");
+    let output = niffer(dir, &["check"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}

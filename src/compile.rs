@@ -1143,8 +1143,9 @@ struct TestBinding {
 }
 
 enum BindingKind {
-    // Each view must fit a whole number of its own array elements in the buffer.
-    Storage { words_per_element: u32 },
+    // Check each view separately. Its header must fit, and the remaining words must hold
+    // whole array elements.
+    Storage(StorageLayout),
     Texture(TextureBinding),
     Sampler,
 }
@@ -1161,30 +1162,63 @@ fn binding_kind(module: &naga::Module, variable: &naga::GlobalVariable) -> Resul
             .map(BindingKind::Texture)
             .map_err(anyhow::Error::msg),
         naga::TypeInner::Sampler { comparison: false } => Ok(BindingKind::Sampler),
-        _ => element_words(module, variable)
-            .map(|words_per_element| BindingKind::Storage { words_per_element })
+        _ => storage_layout(module, variable)
+            .map(BindingKind::Storage)
             .context(
                 "test bindings must be storage buffers of runtime-sized arrays with a whole-word \
-                 stride, textures or samplers without comparison",
+                 stride, structs that end in such an array, textures or samplers without \
+                 comparison",
             ),
     }
 }
 
-fn element_words(module: &naga::Module, variable: &naga::GlobalVariable) -> Option<u32> {
+// Sizes in 32-bit words for a storage array or a struct ending in one.
+#[derive(Clone, Copy)]
+struct StorageLayout {
+    // Words before the first element, including padding. Zero for a bare array.
+    header: u32,
+    // Words per array element, including padding between elements.
+    element: u32,
+    // Minimum binding size in words. Include the header, one element and any padding at the
+    // end of the struct.
+    least: u32,
+}
+
+impl StorageLayout {
+    fn fits(self, words: u32) -> bool {
+        words >= self.least && (words - self.header).is_multiple_of(self.element)
+    }
+}
+
+fn storage_layout(module: &naga::Module, variable: &naga::GlobalVariable) -> Option<StorageLayout> {
     if !matches!(variable.space, naga::AddressSpace::Storage { .. }) {
         return None;
     }
+
+    // Look for a runtime-sized array either on its own or in the last field of a struct.
+    let (array, header, span) = match &module.types[variable.ty].inner {
+        naga::TypeInner::Struct { members, span } => {
+            let last = members.last()?;
+            (last.ty, last.offset, *span)
+        }
+        _ => (variable.ty, 0, 0),
+    };
     let naga::TypeInner::Array {
         stride,
         size: naga::ArraySize::Dynamic,
         ..
-    } = module.types[variable.ty].inner
+    } = module.types[array].inner
     else {
         return None;
     };
-    // Naga has computed the storage layout including struct and vector
-    // padding. Initialization and views always operate on raw words.
-    (stride > 0 && stride.is_multiple_of(4)).then_some(stride / 4)
+
+    // Naga gives byte offsets and strides including padding. Buffer fills and views use
+    // 32-bit words, so both the array offset and stride must be whole words.
+    (stride > 0 && stride.is_multiple_of(4) && header.is_multiple_of(4)).then_some(StorageLayout {
+        header: header / 4,
+        element: stride / 4,
+        least: span.max(header + stride).div_ceil(4),
+    })
 }
 
 // One `@pipeline_override(target, value)` attribute, before its target is
@@ -1570,7 +1604,7 @@ fn assign_buffers(
     let binding_of = |variable: &str, words: u32, span: Span| {
         let Some(TestBinding {
             binding,
-            kind: BindingKind::Storage { words_per_element },
+            kind: BindingKind::Storage(layout),
         }) = variables.get(variable)
         else {
             return Err(fail(
@@ -1578,10 +1612,19 @@ fn assign_buffers(
                 format!("`{variable}` is not a @group({TEST_GROUP}) storage variable"),
             ));
         };
-        if !words.is_multiple_of(*words_per_element) {
+        if !layout.fits(words) {
+            let StorageLayout {
+                header,
+                element,
+                least,
+            } = *layout;
+            let needed = match header {
+                0 => format!("a multiple of {element} words"),
+                _ => format!("{header} words plus a multiple of {element}, and at least {least}"),
+            };
             return Err(fail(
                 span,
-                format!("`{variable}` needs a multiple of {words_per_element} words, got {words}"),
+                format!("`{variable}` needs {needed}, got {words}"),
             ));
         }
         Ok(*binding)

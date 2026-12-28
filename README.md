@@ -129,7 +129,8 @@ dispatch. Declare buffers in `@group(1)` and describe them on the test:
 - `@setup(FUNCTION)` runs a separate dispatch before the test, sharing its
   buffers and workgroup size. Repeat it for steps that run in order.
 
-Use runtime-sized storage arrays with a stride divisible by four bytes.
+Use runtime-sized storage arrays with a stride divisible by four bytes, or
+structs that end in one.
 Count raw 32-bit words including padding. For instance, each element of
 `array<vec3f>` takes four words. For structs use the WGSL storage layout.
 Each binding and view must contain whole elements.

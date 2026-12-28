@@ -215,9 +215,9 @@
 //! ## Storage buffers and setup steps
 //!
 //! Use storage buffers to test functions that read or modify data across
-//! dispatches. Declare runtime-sized storage arrays with whole-word strides in
-//! `@group(1)`, each with a distinct binding number, then add these attributes
-//! to the test:
+//! dispatches. In `@group(1)`, give each buffer a unique binding number. Use a runtime-sized
+//! array or a struct ending in one. Each element, including padding, must take a whole
+//! number of 32-bit words. Add the following attributes to the test.
 //!
 //! - **`@buffer(NAME, words, fill)`** allocates a fresh buffer for every run.
 //!   `words` is a positive count of 32-bit words; each word starts at `fill`.
@@ -268,6 +268,8 @@
 //!   number of elements. Include padding in the stride. For example, a `vec2u`
 //!   takes two words and both `vec3f` and `vec4u` take four. Structs use the
 //!   same storage layout as the compiled shader.
+//! - For a struct, include all words before the array. Allow space for at least one element
+//!   and any padding required at the end of the struct.
 //!
 //! Invalid declarations fail during compilation. GPU limit checks include
 //! each buffer and the largest workgroup memory requirement across all steps.
