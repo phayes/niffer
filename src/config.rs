@@ -152,6 +152,8 @@
 //! Set `metal_strict_math = true` under `[tests]` to request safe arithmetic
 //! and precise functions on Metal. The CLI uses this for test and setup
 //! pipelines. Library callers configure [`crate::Runner::with_metal_strict_math`].
+//! Use `@metal_math(strict)` or `@metal_math(relaxed)` on a test to override
+//! this setting for that test and its setup steps.
 //!
 //! # Workgroup sizes
 //!

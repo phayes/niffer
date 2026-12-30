@@ -212,6 +212,44 @@
 //!
 //! Each test uses its own override values, even when tests share shader source.
 //!
+//! ## Metal arithmetic
+//!
+//! Apple's Metal compiler can speed up floating-point calculations by
+//! rearranging operations. This can change where rounding occurs and affect
+//! whether a test passes. Use `@metal_math` on the test function to choose
+//! how Metal evaluates the test and its setup steps.
+//!
+//! - **`@metal_math(strict)`** preserves the order of operations and uses
+//!   precise math functions. Metal can still combine a multiply and an add
+//!   into one operation that rounds only once.
+//! - **`@metal_math(relaxed)`** allows Metal to reorder and combine operations
+//!   for speed. This is the default.
+//!
+//! On macOS versions before 15 and iOS versions before 18, both settings
+//! disable these speed optimizations (fast math) and behave alike.
+//!
+//! Here, `f32` can represent 2²⁴ exactly, but it can't represent 2²⁴ + 1.
+//! With strict math, the sum rounds back to 2²⁴, so subtracting 2²⁴ gives 0.
+//! With relaxed math, Metal may cancel the two occurrences of `values[0]`
+//! and return `values[1]`, which is 1.
+//!
+//! ```wesl
+//! @group(1) @binding(0) var<storage, read_write> values: array<f32>;
+//!
+//! // These hexadecimal values encode 2²⁴ and 1.0 as f32 values.
+//! @metal_math(strict)
+//! @buffer(values, array(0x4b800000u, 0x3f800000u))
+//! @expects(0.0)
+//! fn test_rounds_as_written() -> f32 {
+//!     return (values[0] + values[1]) - values[0];
+//! }
+//! ```
+//!
+//! Set the suite default with [`Runner::with_metal_strict_math`] or, for the
+//! CLI, `metal_strict_math` in the [project configuration](config). A test's
+//! `@metal_math` attribute overrides that default for the test and its setup
+//! steps. Other GPU backends ignore the attribute and still run the test.
+//!
 //! ## Storage buffers and setup steps
 //!
 //! Use storage buffers to test functions that read or modify data across
@@ -488,7 +526,7 @@ pub use gpu::{DeviceError, LimitError, Runner};
 pub use input::{
     CompileOptions, Configuration, Fixtures, Mode, OverrideRef, OverrideRefError, TestInput,
 };
-pub use plan::{PlannedTest, TestId, TestPlan};
+pub use plan::{MetalMath, PlannedTest, TestId, TestPlan};
 pub use report::{
     Component, Failure, ScalarValue, SkipReason, Status, TestOutcome, TestReport, Value, ValueShape,
 };

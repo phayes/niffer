@@ -1,6 +1,6 @@
 use niffer::{
-    CompileOptions, Component, Configuration, Mode, ScalarValue as S, SkipReason, Status,
-    TestInput, ValueShape, wesl,
+    CompileOptions, Component, Configuration, MetalMath, Mode, ScalarValue as S, SkipReason,
+    Status, TestInput, ValueShape, wesl,
 };
 use wesl::resolver::VirtualResolver;
 
@@ -2027,6 +2027,120 @@ fn dispatch_rejects_bad_counts_and_signatures() {
         let source = format!("@expects(7u) fn test_x({args}) -> u32 {{ return 7u; }}");
         assert!(compile(&source).is_err(), "accepted {args}");
     }
+}
+
+// In f32, 2²⁴ + 1 rounds back to 2²⁴, so (2²⁴ + 1) - 2²⁴ gives 0.
+// Relaxed math may cancel the two powers of two before rounding, leaving 1.
+// Each test returns the setup step's result followed by its own result.
+const METAL_MATH: &str = "
+    @group(1) @binding(0) var<storage, read_write> values: array<f32>;
+    fn rounding() -> f32 { return (values[0] + values[1]) - values[0]; }
+    fn store_rounding() { values[2] = rounding(); }
+    @buffer(values, array(0x4b800000u, 0x3f800000u, 0u)) @setup(store_rounding)
+    @expects(vec2f(0.0))
+    fn test_unset() -> vec2f { return vec2f(values[2], rounding()); }
+    @metal_math(strict)
+    @buffer(values, array(0x4b800000u, 0x3f800000u, 0u)) @setup(store_rounding)
+    @expects(vec2f(0.0))
+    fn test_strict() -> vec2f { return vec2f(values[2], rounding()); }
+    @metal_math(relaxed)
+    @buffer(values, array(0x4b800000u, 0x3f800000u, 0u)) @setup(store_rounding)
+    @expects(vec2f(1.0))
+    fn test_relaxed() -> vec2f { return vec2f(values[2], rounding()); }";
+
+#[test]
+fn gpu_metal_math_overrides_the_runner_for_tests_and_setup() {
+    let plan = compile(METAL_MATH).unwrap();
+    let runner = niffer::Runner::new().unwrap();
+    if runner.adapter_info().unwrap().backend != niffer::wgpu::Backend::Metal {
+        eprintln!("skipped: @metal_math only affects the Metal backend");
+        return;
+    }
+
+    // Results follow declaration order: no attribute, strict, then relaxed.
+    let run = |runner: &niffer::Runner| -> [Vec<S>; 3] {
+        let outcomes = runner.run(&plan).outcomes;
+        let values = outcomes
+            .iter()
+            .map(|o| o.actual().unwrap()[0].components.clone());
+        values.collect::<Vec<_>>().try_into().unwrap()
+    };
+    let exact = vec![S::F32(0.0); 2];
+    let [relaxed, strict_test, relaxed_test] = run(&runner);
+    if relaxed == exact && relaxed_test == exact {
+        eprintln!("skipped: this Metal compiler gives the same result in both settings");
+        return;
+    }
+
+    // Only the test without the attribute follows the runner's setting.
+    assert_eq!(relaxed, vec![S::F32(1.0); 2]);
+    assert_eq!(strict_test, exact);
+    assert_eq!(relaxed_test, relaxed);
+    assert_eq!(
+        run(&runner.with_metal_strict_math(true)),
+        [exact.clone(), exact, relaxed]
+    );
+}
+
+#[test]
+fn metal_math_is_recorded_in_the_plan_and_manifest() {
+    let plan = compile(METAL_MATH).unwrap();
+    let settings: Vec<_> = plan.tests().iter().map(|t| t.metal_math()).collect();
+    assert_eq!(
+        settings,
+        [None, Some(MetalMath::Strict), Some(MetalMath::Relaxed)]
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    niffer::write_wgsl(dir.path(), &[(Mode::new("plain"), plan)]).unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("plain/package/tests.tests.json")).unwrap(),
+    )
+    .unwrap();
+    let settings: Vec<_> = (0..3)
+        .map(|i| &manifest["tests"][i]["metal_math"])
+        .collect();
+    assert_eq!(
+        settings,
+        [
+            &serde_json::json!(null),
+            &serde_json::json!("strict"),
+            &serde_json::json!("relaxed"),
+        ]
+    );
+}
+
+#[test]
+fn metal_math_misuse_fails_during_compilation() {
+    for (attribute, message) in [
+        ("@metal_math", "expected one setting"),
+        ("@metal_math(strict, relaxed)", "expected one setting"),
+        ("@metal_math(fast)", "unknown setting `fast`"),
+        ("@metal_math(true)", "strict or relaxed"),
+        (
+            "@metal_math(strict) @metal_math(relaxed)",
+            "duplicate @metal_math",
+        ),
+    ] {
+        let source = format!("{attribute} @expects(0u) fn test_x() -> u32 {{ return 0u; }}");
+        let error = module_error(compile(&source).unwrap_err());
+        assert!(
+            error.diagnostic.contains(message),
+            "{attribute}: {}",
+            error.diagnostic
+        );
+    }
+
+    // Only test functions can specify `@metal_math`. Helpers and setup
+    // functions inherit the calling test's setting.
+    let source = "@metal_math(strict) fn helper() -> u32 { return 0u; }
+        @expects(0u) fn test_x() -> u32 { return helper(); }";
+    let error = module_error(compile(source).unwrap_err());
+    assert!(
+        error.diagnostic.contains("only allowed on test_ functions"),
+        "{}",
+        error.diagnostic
+    );
 }
 
 #[test]

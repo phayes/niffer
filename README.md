@@ -466,6 +466,23 @@ is false. Other backends ignore this option. For the Rust API use
 `Runner::with_metal_strict_math`. When running exported WGSL separately,
 set the same pipeline option on the host.
 
+To choose the setting for one test, add `@metal_math(strict)` or
+`@metal_math(relaxed)`. It takes priority over the suite-wide setting and
+also applies to the test's setup steps. Test manifests list it as
+`metal_math`.
+
+```wesl
+@group(1) @binding(0) var<storage, read_write> values: array<f32>;
+
+// The buffer holds the bits of 2^24 and 1.0. Their sum rounds to 2^24.
+@metal_math(strict)
+@buffer(values, array(0x4b800000u, 0x3f800000u))
+@expects(0.0)
+fn test_rounds_as_written() -> f32 {
+    return (values[0] + values[1]) - values[0];
+}
+```
+
 ### Choose workgroup sizes and modes
 
 ```toml

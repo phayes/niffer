@@ -16,6 +16,37 @@ pub struct TestId {
     pub configuration: String,
 }
 
+/// Controls how Metal evaluates floating-point expressions in a test and its
+/// setup steps. Other GPU backends ignore `@metal_math` and still run the test.
+///
+/// Before macOS 15 or iOS 18, both settings disable fast math and behave alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetalMath {
+    /// Metal may reorder and combine operations for speed, which can change results.
+    Relaxed,
+    /// Metal preserves the order of operations and uses precise math functions.
+    /// It can still combine a multiply and an add, rounding only once.
+    Strict,
+}
+
+impl MetalMath {
+    // Parses the setting in `@metal_math(strict)` or `@metal_math(relaxed)`.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "relaxed" => Some(Self::Relaxed),
+            "strict" => Some(Self::Strict),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Relaxed => "relaxed",
+            Self::Strict => "strict",
+        }
+    }
+}
+
 /// One compiled test at one configuration, available through [`TestPlan::tests`].
 /// Use its methods to inspect the expected result, generated shader, and GPU
 /// resource requirements before running it.
@@ -29,6 +60,8 @@ pub struct PlannedTest {
     pub(crate) required: bool,
     pub(crate) workgroup_storage_bytes: u64,
     pub(crate) enable_subgroups: bool,
+    // Without `@metal_math`, the test inherits the runner's setting.
+    pub(crate) metal_math: Option<MetalMath>,
     pub(crate) expected: Value,
     pub(crate) wgsl: Arc<str>,
     pub(crate) entry_point: String,
@@ -114,6 +147,12 @@ impl PlannedTest {
     /// test and its setup dispatches, after applying override values.
     pub fn workgroup_storage_bytes(&self) -> u64 {
         self.workgroup_storage_bytes
+    }
+    /// Returns the test's `@metal_math` setting, which also applies to setup steps.
+    /// `None` means the test uses the suite default set by
+    /// [`Runner::with_metal_strict_math`](crate::Runner::with_metal_strict_math).
+    pub fn metal_math(&self) -> Option<MetalMath> {
+        self.metal_math
     }
     /// Returns the value every lane must produce to pass.
     pub fn expected(&self) -> &Value {

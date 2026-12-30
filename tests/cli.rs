@@ -473,6 +473,7 @@ fn check_and_export_include_array_tests_and_setup_entry_points() {
             "entry_point": "niffer_test_harness_main_0",
             "lanes_override": "niffer_test_harness_lanes",
             "constants": {},
+            "metal_math": null,
             "results": { "group": 0, "binding": 0, "words_per_lane": 5 },
             "expected": expected,
             "buffers": [{ "words": 5, "fill": 99 }],

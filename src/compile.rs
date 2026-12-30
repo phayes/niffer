@@ -1,7 +1,7 @@
 use crate::{
     CompileOptions, CompiledSuite, Configuration, Mode, OverrideRef, PlannedTest, ScalarValue,
     TestId, TestInput, TestPlan, Value, ValueShape, expectation,
-    plan::{BufferInit, Resource, Step, TestBuffer},
+    plan::{BufferInit, MetalMath, Resource, Step, TestBuffer},
     texture::{self, TestSampler, TestTexture, TexelFormat, TextureBinding},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -891,6 +891,8 @@ struct Case {
     assigned: Assigned,
     // The test's `@setup` functions and their arguments, in the order they run.
     setup: Vec<Setup>,
+    // Setting from `@metal_math`, which also applies to the setup steps.
+    metal_math: Option<MetalMath>,
 }
 
 struct Setup {
@@ -909,8 +911,9 @@ const TEXTURE_VIEW: &str = "texture_view";
 const SAMPLER: &str = "sampler";
 const SETUP: &str = "setup";
 const DISPATCH: &str = "dispatch";
+const METAL_MATH: &str = "metal_math";
 // Every attribute the harness reads and removes before validation.
-const TEST_ATTRIBUTES: [&str; 9] = [
+const TEST_ATTRIBUTES: [&str; 10] = [
     "expects",
     PIPELINE_OVERRIDE,
     BUFFER,
@@ -920,6 +923,7 @@ const TEST_ATTRIBUTES: [&str; 9] = [
     SAMPLER,
     SETUP,
     DISPATCH,
+    METAL_MATH,
 ];
 // Test shaders use group 1 for resources. The harness reserves group 0 for results.
 pub(super) const TEST_GROUP: u32 = 1;
@@ -941,10 +945,11 @@ struct Resources {
     // Setup functions and their independent grids, in execution order.
     setup: Vec<(String, [u32; 3], Span)>,
     dispatch: Option<[u32; 3]>,
+    metal_math: Option<MetalMath>,
 }
 
 impl Resources {
-    // Records a buffer or dispatch attribute and its source
+    // Records a test attribute and, when needed, its source
     // position. Returns an error for invalid arguments; ignores other names.
     // Referenced variables and functions are checked later.
     fn record(
@@ -1027,6 +1032,14 @@ impl Resources {
                 ensure!(self.dispatch.is_none(), "duplicate @dispatch");
                 self.dispatch = Some(dispatch_grid(dimensions)?);
             }
+            (METAL_MATH, [setting]) => {
+                ensure!(self.metal_math.is_none(), "duplicate @metal_math");
+                let name = identifier(setting, "strict or relaxed")?;
+                self.metal_math = Some(MetalMath::from_name(&name).with_context(|| {
+                    format!("unknown setting `{name}`; expected strict or relaxed")
+                })?);
+            }
+            (METAL_MATH, _) => bail!("expected one setting: strict or relaxed"),
             _ => {}
         }
         Ok(())
@@ -1834,7 +1847,8 @@ fn annotate(linked_module: &mut Linked, options: &CompileOptions) -> Result<Anno
                             span,
                         });
                     }
-                    BUFFER | BUFFER_VIEW | TEXTURE | TEXTURE_VIEW | SAMPLER | SETUP | DISPATCH => {
+                    BUFFER | BUFFER_VIEW | TEXTURE | TEXTURE_VIEW | SAMPLER | SETUP | DISPATCH
+                    | METAL_MATH => {
                         resources
                             .entry(name.clone())
                             .or_default()
@@ -2040,6 +2054,7 @@ fn plan_module(
             overrides,
             assigned,
             setup,
+            metal_math: declared.metal_math,
         });
     }
     if cases.is_empty() {
@@ -2146,6 +2161,7 @@ fn plan_module(
                 required: config.required,
                 workgroup_storage_bytes,
                 enable_subgroups: mode.enable_subgroups,
+                metal_math: case.metal_math,
                 expected: case.expected.clone(),
                 wgsl: wgsl.clone(),
                 entry_point: entry.entry_point.clone(),

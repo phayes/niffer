@@ -1,5 +1,5 @@
 use crate::{
-    CompiledModule, Mode, PlannedTest, ScalarValue, TestPlan,
+    CompiledModule, MetalMath, Mode, PlannedTest, ScalarValue, TestPlan,
     plan::{BufferInit, Resource},
 };
 use serde::Serialize;
@@ -49,6 +49,8 @@ pub struct ExportError {
 /// - `lanes_override`: the `override` to set to `workgroup_size`, or `null` for
 ///   a test that runs one invocation per workgroup.
 /// - `constants`: other override values, by name or numeric `@id`.
+/// - `metal_math`: `"strict"` or `"relaxed"` for the test and its setup steps.
+///   A value of `null` means the test uses the suite default.
 /// - `results`: the `@group(0) @binding(0)` buffer the test writes, with
 ///   `words_per_lane` 32-bit words per invocation. Allow `workgroup_size`
 ///   invocations per group, ordered by local lane within each workgroup.
@@ -138,6 +140,7 @@ struct TestManifest<'a> {
     dispatch: [u32; 3],
     lanes_override: Option<&'a str>,
     constants: BTreeMap<&'a str, f64>,
+    metal_math: Option<&'static str>,
     results: ResultsManifest,
     expected: Vec<ExpectedWord>,
     buffers: Vec<BufferManifest<'a>>,
@@ -234,6 +237,7 @@ impl<'a> TestManifest<'a> {
                 .iter()
                 .map(|(key, value)| (key.as_str(), *value))
                 .collect(),
+            metal_math: test.metal_math.map(MetalMath::name),
             results: ResultsManifest {
                 group: 0,
                 binding: 0,

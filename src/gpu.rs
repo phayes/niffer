@@ -1,6 +1,6 @@
 use crate::{
     PlannedTest, SkipReason, Status, TestOutcome, TestPlan, TestReport,
-    plan::{BufferInit, Resource, TestBuffer},
+    plan::{BufferInit, MetalMath, Resource, TestBuffer},
     texture::{TestSampler, TestTexture},
 };
 use anyhow::{Result, bail};
@@ -85,8 +85,13 @@ pub struct Runner {
 }
 
 impl Runner {
-    /// Request safe arithmetic and precise functions for all Metal test and
-    /// setup pipelines. Off by default. Other backends ignore the option.
+    /// Sets the default for tests and setup steps on Metal. Pass `true` to
+    /// preserve the order of floating-point operations and use precise math
+    /// functions. The default is `false` (relaxed).
+    ///
+    /// A test's [`@metal_math`](PlannedTest::metal_math) attribute overrides
+    /// this default for the test and its setup steps. Other GPU backends
+    /// ignore both settings and still run the test.
     #[must_use]
     pub fn with_metal_strict_math(mut self, enabled: bool) -> Self {
         self.metal_strict_math = enabled;
@@ -373,6 +378,9 @@ impl Runner {
             .map(|(key, value)| (key.as_str(), *value))
             .chain(lanes)
             .collect();
+        let metal_strict_math = test
+            .metal_math
+            .map_or(self.metal_strict_math, |math| math == MetalMath::Strict);
         let size = test.result_bytes();
 
         // Create the compute pipelines, setup steps first, and return any
@@ -387,7 +395,7 @@ impl Runner {
                     entry_point: Some(entry_point),
                     compilation_options: wgpu::PipelineCompilationOptions {
                         constants: &constants,
-                        metal_strict_math: self.metal_strict_math,
+                        metal_strict_math,
                         ..Default::default()
                     },
                     cache: None,
